@@ -5,7 +5,8 @@ import { insertBefore } from '../layerOrder';
 const LAYER = 'traffic-density';
 export const TRAFFIC_COLORS: Record<TrafficType, string> = {
   cargo: '#2c73b8', tanker: '#cb8721', passenger: '#20876a', fishing: '#a05899',
-  sailing: '#4ea598', pleasure: '#3a99c5', fast: '#d16e5c', other: '#747d8c',
+  sailing: '#4ea598', pleasure: '#3a99c5', fast: '#d16e5c',
+  towing: '#805ab2', work: '#a28b26', publicService: '#c44c76', other: '#837462', unknown: '#747d8c',
 };
 
 const rgb = Object.fromEntries(TRAFFIC_TYPES.map(type => [type, parseInt(TRAFFIC_COLORS[type].slice(1), 16)]));

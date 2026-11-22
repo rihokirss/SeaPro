@@ -1,6 +1,7 @@
 import type { GeoJSONSource, Map as MapLibreMap } from 'maplibre-gl';
 import type { Feature, FeatureCollection } from 'geojson';
-import { trafficType, type Vessel } from '@seapro/shared';
+import { trafficType, type TrafficType, type Vessel } from '@seapro/shared';
+import { VESSEL_COLORS } from '../icons';
 import { insertBefore } from '../layerOrder';
 import {
   MIN_HULL_LENGTH_PX,
@@ -43,24 +44,12 @@ export const VESSEL_LAYERS = [VESSEL_HULL_FILL, VESSELS_LAYER];
 /** Miinimumkiirus sõlmedes, mille juures loeme laeva liikuvaks. */
 const MOVING_SOG = 0.5;
 
-/** Täidisvärvid kere jaoks — samad toonid mis ikoonidel. */
-const HULL_COLORS: Record<string, string> = {
-  default: '#c9d6df',
-  cargo: '#8fb8d8',
-  tanker: '#e0a83f',
-  passenger: '#7fd0a8',
-  fishing: '#d8a0d0',
-  sailing: '#a8d8d0',
-  pleasure: '#65b9d2',
-  fast: '#e08f7f',
-};
-
-function commonProps(v: Vessel, category: string, moving: boolean, hasHeading: boolean) {
+function commonProps(v: Vessel, category: TrafficType, moving: boolean, hasHeading: boolean) {
   return {
     mmsi: v.mmsi,
     name: v.name ?? '',
     category,
-    color: HULL_COLORS[category] ?? HULL_COLORS.default!,
+    color: VESSEL_COLORS[category],
     bearing: v.heading ?? v.cog ?? 0,
     sog: v.sog ?? null,
     cog: v.cog ?? null,
@@ -90,8 +79,7 @@ export function updateVessels(map: MapLibreMap, list: Vessel[], zoom: number): v
     // Vööri suund on parem kui kurss üle põhja: triivival või manööverdaval
     // laeval need erinevad ja vöör näitab, kuhu ta tegelikult osutab.
     const hasHeading = v.heading !== undefined || v.cog !== undefined;
-    const type = trafficType(v.shipType);
-    const category = type === 'other' ? 'default' : type;
+    const category = trafficType(v.shipType);
     const props = commonProps(v, category, moving, hasHeading);
 
     const dims = hullDimensions(v);

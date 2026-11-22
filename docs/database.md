@@ -77,7 +77,7 @@ jaotuvad logaritmiliselt. Skaala arvutatakse laaditud kaardiala ja valitud perio
 Kui kõigis liiklusega ruutudes on teepikkus sama, kasutatakse tumedaimat tooni. Vaate pingereas liidetakse nähtavate ruutude meremiilid.
 
 Igapäevane ajaloo hooldus valmistab aastavaate päeva- ja kuukoondid ette. Need säilivad kataloogis
-`data/ais-traffic-grids-v1` ka pärast rakenduse restarti. Server kontrollib päevade koondamise ajatempleid
+`data/ais-traffic-grids-v2` ka pärast rakenduse restarti. Server kontrollib päevade koondamise ajatempleid
 ning arvutab muutunud või puuduva koondi arhiivist uuesti.
 
 Üle 15 minuti andmelünki ja üle 100 sõlme eeldavaid asukohahüppeid ei ühendata.

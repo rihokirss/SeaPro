@@ -1,20 +1,7 @@
-export const TRAFFIC_TYPES = ['cargo', 'tanker', 'passenger', 'fishing', 'sailing', 'pleasure', 'fast', 'other'] as const;
-export type TrafficType = typeof TRAFFIC_TYPES[number];
+import type { TrafficType } from './shipTypes.js';
+
 export const TRAFFIC_PERIODS = [1, 7, 30, 365] as const;
 export type TrafficPeriod = typeof TRAFFIC_PERIODS[number];
-
-export function trafficType(code?: number): TrafficType {
-  if (code === 30) return 'fishing';
-  if (code === 36) return 'sailing';
-  if (code === 37) return 'pleasure';
-  switch (Math.floor((code ?? 0) / 10)) {
-    case 4: return 'fast';
-    case 6: return 'passenger';
-    case 7: return 'cargo';
-    case 8: return 'tanker';
-    default: return 'other';
-  }
-}
 
 // A square in Web Mercator is ~500 m on the ground at 60°N. The fixed world
 // division also keeps cell edges aligned when combining cells or wrapping the map.

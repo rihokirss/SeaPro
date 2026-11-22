@@ -3,6 +3,7 @@ import type { Map as MapLibreMap, MapGeoJSONFeature } from 'maplibre-gl';
 import type { Variable } from '@seapro/shared';
 import { degreesToCompass } from '@seapro/shared';
 import { localeTag, type Lang, type Translate } from '../i18n';
+import { vesselTypeName } from '../lib/vesselTypeName';
 import { formatValue, unitLabel, type SpeedUnit } from '../lib/units';
 import { STATIONS_LAYER } from './layers/stations';
 import { VESSEL_LAYERS } from './layers/vessels';
@@ -376,10 +377,9 @@ function vesselTipHtml(f: MapGeoJSONFeature, ctx: PopupContext): string {
 
   const name = String(p.name ?? '').trim() || t('vessel.unknown');
   const sog = p.sog === null || p.sog === undefined ? null : Number(p.sog);
-  const category = String(p.category ?? 'default');
   const lengthM = p.lengthM === null || p.lengthM === undefined ? null : Number(p.lengthM);
 
-  const type = t(`key.vessel.${category === 'default' ? 'other' : category}`);
+  const type = vesselTypeName(nullableNumber(p.shipType), t);
 
   return tipHtml({
     title: name,
@@ -433,13 +433,10 @@ function clickTarget(
 
   if (VESSEL_LAYERS.includes(layer)) {
     const shipType = nullableNumber(p.shipType);
-    const category = String(p.category ?? 'default');
     return {
       id: `vessel:${String(p.mmsi ?? '')}`,
       title: String(p.name ?? '').trim() || ctx.t('vessel.unknown'),
-      kind: shipType === null
-        ? ctx.t(`key.vessel.${category === 'default' ? 'other' : category}`)
-        : vesselTypeName(shipType, ctx.t),
+      kind: vesselTypeName(shipType, ctx.t),
       lngLat,
       html: vesselHtml(f, ctx),
     };
@@ -656,7 +653,7 @@ function vesselHtml(f: MapGeoJSONFeature, ctx: PopupContext): string {
   const destination = String(p.destination ?? '').trim();
   const callSign = String(p.callSign ?? '').trim();
   const imo = p.imo === null || p.imo === undefined ? null : Number(p.imo);
-  const shipType = p.shipType === null || p.shipType === undefined ? null : Number(p.shipType);
+  const shipType = nullableNumber(p.shipType);
   const flag = String(p.flag ?? '').trim();
   const eta = String(p.eta ?? '').trim();
   const draughtM = p.draughtM === null || p.draughtM === undefined ? null : Number(p.draughtM);
@@ -665,11 +662,7 @@ function vesselHtml(f: MapGeoJSONFeature, ctx: PopupContext): string {
       ? null
       : Number(p.positionFixType);
 
-  const rows: string[] = [];
-
-  if (shipType !== null && Number.isFinite(shipType)) {
-    rows.push(row(t('vessel.type'), escapeHtml(vesselTypeName(shipType, t)), ''));
-  }
+  const rows = [row(t('vessel.type'), escapeHtml(vesselTypeName(shipType, t)), '')];
   if (lengthM !== null) {
     rows.push(
       row(t('vessel.size'), `${lengthM} × ${beamM ?? '?'}`, 'm'),
@@ -729,32 +722,6 @@ function vesselHtml(f: MapGeoJSONFeature, ctx: PopupContext): string {
       <div class="popup__source">AIS · ${escapeHtml(String(p.source ?? ''))}</div>
       <div class="vessel-history__actions vessel-popup-actions">${actions}</div>
     </div>`;
-}
-
-/** AIS sõnumi 0–99 laevatüüp kasutajale arusaadavaks nimetuseks. */
-function vesselTypeName(code: number, t: Translate): string {
-  if (code === 30) return t('key.vessel.fishing');
-  if (code === 31) return t('vessel.type.towing');
-  if (code === 32) return t('vessel.type.towingLarge');
-  if (code === 33) return t('vessel.type.dredging');
-  if (code === 34) return t('vessel.type.diving');
-  if (code === 35) return t('vessel.type.military');
-  if (code === 36) return t('key.vessel.sailing');
-  if (code === 37) return t('key.vessel.pleasure');
-  if (code === 50) return t('vessel.type.pilot');
-  if (code === 51) return t('vessel.type.sar');
-  if (code === 52) return t('vessel.type.tug');
-  if (code === 53) return t('vessel.type.portTender');
-  if (code === 54) return t('vessel.type.antiPollution');
-  if (code === 55) return t('vessel.type.lawEnforcement');
-  if (code === 58) return t('vessel.type.medical');
-  if (code >= 20 && code <= 29) return t('vessel.type.wig');
-  if (code >= 40 && code <= 49) return t('key.vessel.fast');
-  if (code >= 60 && code <= 69) return t('key.vessel.passenger');
-  if (code >= 70 && code <= 79) return t('key.vessel.cargo');
-  if (code >= 80 && code <= 89) return t('key.vessel.tanker');
-  if (code >= 90 && code <= 99) return t('key.vessel.other');
-  return t('vessel.type.unknown');
 }
 
 function navigationTipHtml(f: MapGeoJSONFeature, ctx: PopupContext): string {

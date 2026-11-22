@@ -1,3 +1,4 @@
+import { TRAFFIC_TYPES } from '@seapro/shared';
 import { useEffect, useRef, useState } from 'react';
 import { Info } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -158,21 +159,10 @@ export function MapKey({
           {activeTab === 'vessels' && showVessels ? (
             <section className="mapkey__section">
               <ul>
-                {(
-                  [
-                    ['cargo', 'key.vessel.cargo'],
-                    ['tanker', 'key.vessel.tanker'],
-                    ['passenger', 'key.vessel.passenger'],
-                    ['fishing', 'key.vessel.fishing'],
-                    ['sailing', 'key.vessel.sailing'],
-                    ['pleasure', 'key.vessel.pleasure'],
-                    ['fast', 'key.vessel.fast'],
-                    ['default', 'key.vessel.other'],
-                  ] as const
-                ).map(([category, labelKey]) => (
+                {TRAFFIC_TYPES.map(category => (
                   <li key={category}>
-                    <VesselMark color={VESSEL_COLORS[category]!} />
-                    {t(labelKey)}
+                    <VesselMark color={VESSEL_COLORS[category]} />
+                    {t(`key.vessel.${category}`)}
                   </li>
                 ))}
               </ul>

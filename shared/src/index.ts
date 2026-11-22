@@ -355,7 +355,7 @@ export interface Vessel {
   name?: string;
   callSign?: string;
   imo?: number;
-  /** AIS ship type kood (0-99). */
+  /** AIS ship type kood (0–255). */
   shipType?: number;
   /** Lipuriigi kolmetäheline kood, nt EST või FIN. */
   flag?: string;
@@ -975,4 +975,5 @@ export interface VesselSearchResponse {
   historyAvailable: boolean;
 }
 
+export * from './shipTypes.js';
 export * from './traffic.js';

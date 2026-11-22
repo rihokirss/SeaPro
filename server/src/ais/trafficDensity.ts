@@ -15,7 +15,7 @@ type Position = [number, number];
 const ROW_STRIDE = TRAFFIC_WORLD_CELLS + 1;
 const TYPE_COUNT = TRAFFIC_TYPES.length;
 // Change the directory version if the grid geometry, key encoding or distance calculation changes.
-const gridDirectory = join(dataDirectory, 'ais-traffic-grids-v1');
+const gridDirectory = join(dataDirectory, 'ais-traffic-grids-v2');
 function cellKey(x: number, y: number, type: number) {
   return (y * ROW_STRIDE + x) * TYPE_COUNT + type;
 }

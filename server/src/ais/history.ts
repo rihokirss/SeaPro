@@ -105,7 +105,7 @@ export class AisRecorder {
       cog: finiteRange(v.cog, 0, 359.999),
       heading: finiteRange(v.heading, 0, 359),
       navStat: Number.isInteger(v.navStat) ? finiteRange(v.navStat, 0, 15) : undefined,
-      shipType: Number.isInteger(v.shipType) ? finiteRange(v.shipType, 0, 99) : undefined,
+      shipType: Number.isInteger(v.shipType) ? finiteRange(v.shipType, 0, 255) : undefined,
     };
     const old = this.previous.get(v.mmsi),
       time = Date.parse(v.timestamp);

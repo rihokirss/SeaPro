@@ -1,3 +1,4 @@
+import type { TrafficType } from '@seapro/shared';
 import type { Map as MapLibreMap } from 'maplibre-gl';
 
 /**
@@ -670,8 +671,12 @@ export const FRESHNESS_COLORS: Record<string, string> = {
   none: '#8a9aa6',
 };
 
-const VESSEL_COLORS: Record<string, string> = {
-  default: '#c9d6df',
+const VESSEL_COLORS: Record<TrafficType, string> = {
+  unknown: '#c9d6df',
+  other: '#9c907e',
+  work: '#ccb75a',
+  towing: '#ac8ad7',
+  publicService: '#ef799c',
   cargo: '#8fb8d8',
   tanker: '#e0a83f',
   passenger: '#7fd0a8',
