@@ -12,7 +12,7 @@
     "test:live": "vitest run --config vitest.live.config.ts"
   },
   "dependencies": {
-    "@fastify/static": "^10.1.12",
+    "@fastify/static": "^11.0.0",
     "@mapbox/vector-tile": "^3.0.0",
     "@seapro/shared": "*",
     "d3-contour": "^4.0.3",
