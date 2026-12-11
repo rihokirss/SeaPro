@@ -559,7 +559,7 @@
   "route.auto.issueCode.source_partial": "Reitityksen tietolähteen kattavuus on osittainen.",
   "route.auto.issueCode.source_stale": "Reitityksessä käytettiin vanhentuneita välimuistitietoja.",
   "route.auto.issueCode.start_snapped": "Lähtöpiste siirrettiin navigoitavaan veteen.",
-  "route.auto.issueCode.end_snapped": "Määränpää siirrettiin navigoitavaan veteen.",
+  "route.auto.issueCode.end_snapped": "Laskettu reitti päättyy ennen valittua määränpäätä.",
   "route.auto.issueCode.search_timeout": "Reitin haku ylitti aikarajan.",
   "route.auto.issueCode.search_node_limit": "Reitin haku ylitti laskentarajan.",
   "route.auto.issueCode.no_navigable_route": "Navigoitavaa yhteyttä ei löytynyt.",

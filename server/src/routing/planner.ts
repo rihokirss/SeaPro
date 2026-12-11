@@ -259,7 +259,7 @@ async function planOnSnapshot(
     : undefined;
   let surface: RoutingCostSurface | null = buildPlanSurface(initialMaxCells);
   deadline.checkpoint();
-  const primary = await attemptRouteOnSurface({
+  const primary = await planWithArrivalCheck({
     request,
     planningBbox,
     snapshot,
@@ -285,7 +285,7 @@ async function planOnSnapshot(
     surface = null;
     deadline.checkpoint();
     const fallbackSurface = buildPlanSurface(PREPARED_GRAPH_MAX_CELLS, 'coarse_fallback.');
-    const fallback = await attemptRouteOnSurface({
+    const fallback = await planWithArrivalCheck({
       request,
       planningBbox,
       snapshot,
@@ -326,7 +326,7 @@ async function planOnSnapshot(
     primaryCellSizeM: Math.round(primaryCellSizeM),
   });
   deadline.checkpoint();
-  const refined = await attemptRouteOnSurface({
+  const refined = await planWithArrivalCheck({
     request,
     planningBbox,
     snapshot,
@@ -367,6 +367,74 @@ interface RouteSurfaceAttemptResult {
   response: RoutePlanResponse;
   /** Ainult topoloogiline no_route või lõppkontrolli rasterblokk võib peenvõrest abi saada. */
   refinementEligible: boolean;
+}
+
+/** A coarse coastal cell can stop a long route offshore. Search a small area
+ * around its validated end using the same snapshot and vessel constraints. */
+async function planWithArrivalCheck(input: RouteSurfaceAttemptInput): Promise<RouteSurfaceAttemptResult> {
+  const result = await attemptRouteOnSurface(input);
+  const base = result.response;
+  if (base.status === 'no_route' || input.derivedEndAccess
+    || base.endpoints.end.distanceM <= 1
+    || input.limitIssues.some(issue => issue.details?.endpoint === 'end')) return result;
+
+  const start = base.endpoints.end.snapped;
+  const arrivalRequest = { ...input.request, start };
+  const { end } = arrivalRequest;
+  const bbox = paddedRouteBbox(arrivalRequest, MAX_ENDPOINT_SNAP_M, input.planningBbox);
+  // Leave time to return the accepted route even if the optional search stalls.
+  const budgetMs = Math.min(1_500, input.deadline.remainingMs() - 250);
+  if (budgetMs <= 0) return result;
+  const deadline = planningDeadline(input.deadline.signal, budgetMs);
+  const started = performance.now();
+  try {
+    const surface = buildRoutingCostSurface({
+      bbox, depth: input.snapshot.depth, water: input.snapshot.water,
+      vectors: input.routingVectors, vessel: input.request, checkpoint: deadline.checkpoint,
+      minCellSizeM: REFINED_MIN_CELL_SIZE_M / 2, maxCells: 120_000,
+      positionOverrides: [[start.lon, start.lat], [end.lon, end.lat]],
+    });
+    const leg = await attemptRouteOnSurface({
+      ...input, request: arrivalRequest, surface, deadline,
+      derivedStartAccess: null, limitIssues: [],
+      instrumentation: prefixedInstrumentation(input.instrumentation, 'arrival.'),
+    });
+    const arrival = leg.response;
+    if (arrival.status === 'no_route' || arrival.endpoints.end.distanceM >= base.endpoints.end.distanceM
+      || arrival.segments.some(segment => segment.assessment === 'unknown'
+        || segment.minDepthM === null || segment.minDepthM < segment.requiredDepthM)
+      || !arrival.segments.length) return result;
+
+    const join = arrival.geometry.coordinates[0]!;
+    const last = base.geometry.coordinates.at(-1)!;
+    if (last[0] !== join[0] || last[1] !== join[1]) return result;
+    const coordinates = [...base.geometry.coordinates, ...arrival.geometry.coordinates.slice(1)];
+    const segments = [...base.segments, ...arrival.segments];
+    const waypoints = [...base.navigationWaypoints, ...arrival.navigationWaypoints.slice(1)];
+    if (coordinates.length > MAX_GEOMETRY_POINTS || segments.length > MAX_GEOMETRY_POINTS
+      || waypoints.length > MAX_NAVIGATION_WAYPOINTS) return result;
+    const issues = dedupeIssues([
+      ...base.issues.filter(issue => issue.code !== 'end_snapped' && issue.details?.affectedSegments === undefined),
+      ...endpointIssues(0, arrival.endpoints.end.distanceM), ...segmentIssues(segments),
+    ]);
+    const response: RoutePlan = {
+      ...base,
+      status: routeStatus(issues, segments),
+      geometry: { type: 'LineString', coordinates },
+      navigationWaypoints: waypoints.map(({ lat, lon }, i) => navigationWaypoint(lon, lat, i, waypoints.length)),
+      segments, issues,
+      endpoints: { start: base.endpoints.start, end: arrival.endpoints.end },
+      distanceNm: base.distanceNm + arrival.distanceNm,
+    };
+    return { response, refinementEligible: false };
+  } catch (error) {
+    input.deadline.checkpoint();
+    if (!(error instanceof RoutingPlanTimeoutError)) throw error;
+    return result;
+  } finally {
+    deadline.dispose();
+    input.instrumentation?.phase('arrival.total', performance.now() - started);
+  }
 }
 
 async function attemptRouteOnSurface(
@@ -579,15 +647,11 @@ async function attemptRouteOnSurface(
     ...endpointIssues(start.distanceM, end.distanceM),
     ...segmentIssues(segments),
   ]);
-  const status: RoutePlan['status'] = segments.some((segment) => segment.assessment !== 'clear')
-    || issues.some((issue) => issue.severity === 'warning' || issue.severity === 'critical')
-    ? 'advisory'
-    : 'route';
   const generatedAt = new Date().toISOString();
 
   return {
     response: {
-      status,
+      status: routeStatus(issues, segments),
       geometry: { type: 'LineString', coordinates },
       navigationWaypoints: navigationWaypoints(activeSurface, navigationPath),
       segments,
@@ -753,21 +817,25 @@ async function timedSnapshotPart<T>(
 }
 
 export function routePlanningBbox(request: RoutePlanRequest, distanceM: number): BBox {
+  const paddingM = Math.max(5 * 1_852, Math.min(40 * 1_852, distanceM * 0.25));
+  return paddedRouteBbox(request, paddingM, config.routingBbox);
+}
+
+function paddedRouteBbox(request: RoutePlanRequest, paddingM: number, bounds: BBox): BBox {
   const points = [request.start, request.end];
   const south = Math.min(...points.map((point) => point.lat));
   const north = Math.max(...points.map((point) => point.lat));
   const west = Math.min(...points.map((point) => point.lon));
   const east = Math.max(...points.map((point) => point.lon));
-  const paddingM = Math.max(5 * 1_852, Math.min(40 * 1_852, distanceM * 0.25));
   const middleLatitude = (south + north) / 2;
   const latPadding = paddingM / 111_320;
   const lonPadding = paddingM / Math.max(1_000,
     111_320 * Math.cos(middleLatitude * Math.PI / 180));
   return [
-    Math.max(config.routingBbox[0], south - latPadding),
-    Math.max(config.routingBbox[1], west - lonPadding),
-    Math.min(config.routingBbox[2], north + latPadding),
-    Math.min(config.routingBbox[3], east + lonPadding),
+    Math.max(bounds[0], south - latPadding),
+    Math.max(bounds[1], west - lonPadding),
+    Math.min(bounds[2], north + latPadding),
+    Math.min(bounds[3], east + lonPadding),
   ];
 }
 
@@ -1883,13 +1951,15 @@ function navigationWaypoints(
 ): RouteWaypoint[] {
   return path.map((point, index) => {
     const [lon, lat] = point.position ?? surface.toPosition(point);
-    return {
-      id: `auto-${index + 1}`,
-      lat,
-      lon,
-      ...(index === 0 ? { name: 'A' } : index === path.length - 1 ? { name: 'B' } : {}),
-    };
+    return navigationWaypoint(lon, lat, index, path.length);
   });
+}
+
+function navigationWaypoint(lon: number, lat: number, index: number, count: number): RouteWaypoint {
+  return {
+    id: `auto-${index + 1}`, lat, lon,
+    ...(index === 0 ? { name: 'A' } : index === count - 1 ? { name: 'B' } : {}),
+  };
 }
 
 function snapshotSources(snapshot: RoutingSnapshot): RoutePlanSource[] {
@@ -1945,6 +2015,11 @@ function endpointIssues(startDistanceM: number, endDistanceM: number): RoutePlan
     });
   }
   return issues;
+}
+
+function routeStatus(issues: RoutePlanIssue[], segments: RoutePlanSegment[]): RoutePlan['status'] {
+  return segments.some(segment => segment.assessment !== 'clear') || issues.some(issue => issue.severity !== 'info')
+    ? 'advisory' : 'route';
 }
 
 function segmentIssues(segments: readonly RoutePlanSegment[]): RoutePlanIssue[] {

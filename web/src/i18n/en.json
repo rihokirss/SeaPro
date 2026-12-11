@@ -559,7 +559,7 @@
   "route.auto.issueCode.source_partial": "A routing data source has partial coverage.",
   "route.auto.issueCode.source_stale": "Stale cached routing data was used.",
   "route.auto.issueCode.start_snapped": "The start was moved to navigable water.",
-  "route.auto.issueCode.end_snapped": "The destination was moved to navigable water.",
+  "route.auto.issueCode.end_snapped": "The calculated route ends short of the selected destination.",
   "route.auto.issueCode.search_timeout": "Route search exceeded its time limit.",
   "route.auto.issueCode.search_node_limit": "Route search exceeded its computation limit.",
   "route.auto.issueCode.no_navigable_route": "No navigable connection was found.",

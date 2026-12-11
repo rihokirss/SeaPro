@@ -958,6 +958,53 @@ describe('route planner snapshot integration', () => {
     expect(result.segments.every((segment) => segment.minDepthM === null || segment.minDepthM >= 1.7)).toBe(true);
   });
 
+  it.each([false, true])('extends a partial route along a narrow inlet (shallow end: %s)', async (shallowEnd) => {
+    const row = 30;
+    const snapshot = refinementSnapshot({
+      barrierColumns: Array.from({ length: 85 }, (_, i) => 75 + i),
+      gapRows: [row],
+    });
+    if (shallowEnd) snapshot.depth.depths.fill(0.5, row * 160 + 110, (row + 1) * 160);
+    const lat = rasterRowLatitude(REFINEMENT_BBOX, 60, row);
+    const request = { ...routeRequest(), start: { lat, lon: 24.005 }, end: { lat, lon: 24.06 } };
+    const phases: string[] = [];
+    const result = await planRoute(request, {
+      snapshot, bbox: REFINEMENT_BBOX, instrumentation: { phase: name => phases.push(name) },
+    });
+    if (result.status === 'no_route') throw new Error('Expected a navigable harbour approach');
+    expect(phases).toContain('arrival.accepted_path');
+    const end = result.endpoints.end;
+    expect(end.distanceM).toBeLessThan(400);
+    if (shallowEnd) {
+      expect(end.snapped.lon).toBeLessThan(24.055);
+      expect(end.distanceM).toBeGreaterThan(260);
+      expect(result.issues).toContainEqual(expect.objectContaining({
+        code: 'end_snapped', details: { distanceM: end.distanceM },
+      }));
+    } else {
+      expect(end.distanceM).toBe(0);
+      expect(result.issues.some(issue => issue.code === 'end_snapped')).toBe(false);
+    }
+    expect(result.geometry.coordinates.at(-1)).toEqual([end.snapped.lon, end.snapped.lat]);
+    expect(result.navigationWaypoints.at(-1)).toMatchObject({ ...end.snapped, name: 'B' });
+    expect(result.navigationWaypoints.filter(w => w.name === 'B')).toHaveLength(1);
+    expect(result.segments.every(segment => (segment.minDepthM ?? 0) >= 1.7)).toBe(true);
+  });
+
+  it('keeps the previous approach when only unknown depths would extend it', async () => {
+    const row = 30;
+    const snapshot = refinementSnapshot({
+      barrierColumns: Array.from({ length: 85 }, (_, i) => 75 + i), gapRows: [row],
+    });
+    snapshot.depth.states.fill(RoutingDepthState.NoData, row * 160 + 75, (row + 1) * 160);
+    const lat = rasterRowLatitude(REFINEMENT_BBOX, 60, row);
+    const request = { ...routeRequest(), start: { lat, lon: 24.005 }, end: { lat, lon: 24.06 } };
+    const result = await planRoute(request, { snapshot, bbox: REFINEMENT_BBOX });
+    if (result.status === 'no_route') throw new Error('Expected the original approach');
+    expect(result.endpoints.end.snapped.lon).toBeLessThan(24.0375);
+    expect(result.endpoints.end.distanceM).toBeGreaterThan(1_200);
+  });
+
   it('does not build a fine grid when the optimistic probe cannot cross a solid shallow barrier', async () => {
     const snapshot = refinementSnapshot({
       barrierColumns: Array.from({ length: 10 }, (_, index) => 75 + index),
@@ -1021,6 +1068,7 @@ describe('route planner snapshot integration', () => {
     expect(result.status).toBe('route');
     expect(phases).not.toContain('refinement_probe');
     expect(phases.some((name) => name.startsWith('refinement.'))).toBe(false);
+    expect(phases).not.toContain('arrival.total');
   });
 
   it('reports a harbour registry limit as a warning instead of blocking the route', async () => {

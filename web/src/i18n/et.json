@@ -559,7 +559,7 @@
   "route.auto.issueCode.source_partial": "Ühe marsruudi andmeallika katvus on osaline.",
   "route.auto.issueCode.source_stale": "Kasutati aegunud vahemäluandmeid.",
   "route.auto.issueCode.start_snapped": "Alguspunkt nihutati läbitavale veele.",
-  "route.auto.issueCode.end_snapped": "Lõpp-punkt nihutati läbitavale veele.",
+  "route.auto.issueCode.end_snapped": "Arvutatud tee lõpeb enne valitud sihtpunkti.",
   "route.auto.issueCode.search_timeout": "Marsruudiotsing ületas ajapiiri.",
   "route.auto.issueCode.search_node_limit": "Marsruudiotsing ületas arvutusmahu piiri.",
   "route.auto.issueCode.no_navigable_route": "Läbitavat ühendust ei leitud.",
