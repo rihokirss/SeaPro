@@ -13,6 +13,7 @@ import { RoutingDepthState, type RoutingDepthRaster } from '../src/routing/depth
 import {
   buildPreparedRoutingGraph,
   nearestPreparedGraphTerminal,
+  trustPreparedPathOnSurface,
 } from '../src/routing/preparedGraph.js';
 import {
   planRoute,
@@ -1366,6 +1367,56 @@ describe('route planner snapshot integration', () => {
     expect(result.status).not.toBe('no_route');
     if (result.status === 'no_route') throw new Error('Expected a fine-revalidated detour');
     expect(result.geometry.coordinates.length).toBeGreaterThan(2);
+  });
+});
+
+describe('validated automatic routes', () => {
+  it('uses the ordinary grid when no graph edge is available', async () => {
+    const snapshot = snapshotFor({});
+    snapshot.preparedGraph = buildPreparedRoutingGraph([], BBOX, SOURCE.fetchedAt);
+    const result = await planRoute(routeRequest(), { bbox: BBOX, snapshot });
+    expect(result.status).toBe('route');
+  });
+
+  it('retains both exact endpoints within a single navigable cell', async () => {
+    const snapshot = snapshotFor({});
+    const projection = createRoutingProjection(BBOX);
+    const [lon, lat] = positionForProjection(projection, 6, 6);
+    const request = { ...routeRequest(), start: { lon, lat }, end: { lon: lon + 0.00034, lat } };
+    const result = await planRoute(request, { bbox: BBOX, snapshot });
+    expect(result.status).toBe('route');
+    if (result.status === 'no_route') throw new Error('Expected short route');
+    expect(result.geometry.coordinates).toEqual([[lon, lat], [request.end.lon, lat]]);
+  });
+
+  it('does not open land beside the published centreline in fine validation', () => {
+    const surface = surfaceFor({ depthM: 8 });
+    const exact = (x: number, y: number) => ({ x, y, position: surface.toPosition({ x, y }) });
+    const backbone = [exact(4, 8), exact(15, 8)];
+    const trusted = trustPreparedPathOnSurface(surface, [{
+      points: backbone, kind: 'official', sourceIds: ['transpordiamet-his'],
+    }]);
+    const segment: RoutePlanSegment = { from: exact(4, 9).position, to: exact(15, 9).position,
+      assessment: 'clear', reasons: [], sourceIds: [], requiredDepthM: 1.7, minDepthM: 8 };
+    const snapshot = snapshotFor({});
+    snapshot.water.tiles.set('0:0', { polygons: [] });
+    expect(fineRevalidateSegments(snapshot, trusted, [segment], () => {}, [backbone]))
+      .toMatchObject({ status: 'blocked', reason: 'land' });
+  });
+
+  it('keeps graph and raster search out of a fairway below the small vessel draught', async () => {
+    const from: [number, number] = [24.004, 59.006];
+    const to: [number, number] = [24.020, 59.006];
+    const corridor: RoutingCorridor = { id: 'limited', geometryRole: 'centreline', kind: 'fairway',
+      geometry: { type: 'LineString', coordinates: [from, to] }, maxDraughtM: 1.2,
+      official: true, source: 'vaylavirasto-wfs', fetchedAt: SOURCE.fetchedAt, stale: false };
+    const request = { ...routeRequest(), start: { lon: from[0], lat: from[1] },
+      end: { lon: to[0], lat: to[1] }, draughtM: 2 };
+    const snapshot = snapshotFor({ corridors: [corridor] });
+    const result = await planRoute(request, { snapshot, bbox: BBOX });
+    if (result.status !== 'no_route') {
+      expect(result.geometry.coordinates.every(([, lat]) => Math.abs(lat - from[1]) > 0.00001)).toBe(true);
+    }
   });
 });
 

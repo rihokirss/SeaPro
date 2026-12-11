@@ -1,7 +1,6 @@
 import type { BBox, RoutePlanSource } from '@seapro/shared';
-import { fromArrayBuffer } from 'geotiff';
 import { cache } from '../cache.js';
-import { depthCoverageUrl, type DepthContourBbox } from '../depthContours.js';
+import type { DepthContourBbox } from '../depthContours.js';
 import { request } from '../http.js';
 
 const NATIVE_RESOLUTION = 1 / 960;
@@ -57,6 +56,7 @@ export async function fetchRoutingDepthRaster(
   const requested = snapBbox(bbox, resolution);
   const key = `emodnet:routing-raster:v2:${requested.join(':')}:${resolution}`;
   const result = await cache.get(key, TTL_SECONDS, async () => {
+    const { depthCoverageUrl } = await import('../depthContours.js');
     const response = await request(depthCoverageUrl(requested, {
       // `mean_atlas_land` on WCS GetCapabilities'is küll kirjas, kuid server
       // keeldub seda GetCoverage'is teenindamast. Maa tuleb OpenFreeMapi
@@ -72,6 +72,7 @@ export async function fetchRoutingDepthRaster(
       const detail = new TextDecoder().decode(payload).replace(/<[^>]+>/g, ' ').trim();
       throw new Error(`EMODnet WCS ei tagastanud GeoTIFF-i: ${detail.slice(0, 180)}`);
     }
+    const { fromArrayBuffer } = await import('geotiff');
     const tiff = await fromArrayBuffer(payload);
     const image = await tiff.getImage();
     const raw = await image.readRasters({ interleave: true });
@@ -101,8 +102,22 @@ export async function fetchRoutingDepthRaster(
     };
   });
 
+  // JSON disk caches from previous runs contain indexed objects and null
+  // for NaN. Restore the typed arrays once before cloning them to a worker.
+  const raster = result.value;
+  if (!(raster.depths instanceof Float32Array)) {
+    const count = raster.width * raster.height;
+    const depths = new Float32Array(count);
+    const states = new Uint8Array(count);
+    for (let i = 0; i < count; i++) {
+      depths[i] = raster.depths[i] ?? Number.NaN;
+      states[i] = raster.states[i] ?? RoutingDepthState.NoData;
+    }
+    raster.depths = depths;
+    raster.states = states;
+  }
   return {
-    ...result.value,
+    ...raster,
     source: {
       id: 'emodnet-depth',
       fetchedAt: new Date(Date.now() - result.ageSeconds * 1000).toISOString(),

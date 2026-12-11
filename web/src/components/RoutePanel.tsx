@@ -205,7 +205,7 @@ const WEEKLY_STATIC_ROUTE_SOURCES = new Set([
 ]);
 
 function sourceNeedsAttention(source: RoutePlan['sources'][number], nowMs: number): boolean {
-  const maxAgeSeconds = source.id === 'transpordiamet-warnings' || source.id === 'traficom-warnings'
+  const maxAgeSeconds = source.id === 'transpordiamet-warnings' || source.id === 'traficom-warnings' || source.id === 'vaylavirasto-faults'
     ? 5 * 60
     : source.id === 'emodnet-depth' || source.id === 'transpordiamet-exercise-areas'
       ? 30 * 24 * 3600

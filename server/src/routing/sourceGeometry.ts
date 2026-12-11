@@ -3,6 +3,10 @@ import type { Position, RoutingGeometry } from './sourceTypes.js';
 
 /** Tagastab geomeetria konservatiivse lõuna-lääs-põhi-ida piirdekasti. */
 export function routingGeometryBbox(geometry: RoutingGeometry): BBox {
+  if (geometry.type === 'Point') {
+    const [lon, lat] = geometry.coordinates;
+    return [lat, lon, lat, lon];
+  }
   const points = geometryPositions(geometry);
   if (!points.length) return [0, 0, 0, 0];
   let south = Infinity;

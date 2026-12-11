@@ -1,12 +1,29 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { cache } from '../src/cache.js';
 import type { RoutingDepthRaster } from '../src/routing/depthRaster.js';
 import {
   RoutingDepthState,
+  fetchRoutingDepthRaster,
   routingDepthAt,
 } from '../src/routing/depthRaster.js';
 import { routingWaterAt, type RoutingWaterMask } from '../src/routing/waterMask.js';
 
 describe('routing raster data', () => {
+  it('restores typed depth samples and missing values from a JSON disk cache', async () => {
+    const stored = JSON.parse(JSON.stringify({
+      bbox: [24, 59, 26, 61], width: 2, height: 1,
+      depths: new Float32Array([10, NaN]), states: new Uint8Array([1, 0]),
+    }));
+    const get = vi.spyOn(cache, 'get').mockResolvedValue({
+      value: stored, stale: false, ageSeconds: 30, cacheOutcome: 'fresh',
+    });
+    try {
+      const raster = await fetchRoutingDepthRaster([59, 24, 61, 26]);
+      expect(raster.depths).toEqual(new Float32Array([10, NaN]));
+      expect(raster.states).toEqual(new Uint8Array([1, 0]));
+    } finally { get.mockRestore(); }
+  });
+
   it('keeps water, land and missing depth distinct', () => {
     const raster: RoutingDepthRaster = {
       bbox: [24, 59, 26, 61], width: 2, height: 2,

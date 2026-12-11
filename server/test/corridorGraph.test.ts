@@ -322,6 +322,65 @@ describe('laevatee graafil põhinev routing', () => {
     expect(attempt.graphNodes).toBe(0);
   });
 
+  it('rechecks bridge clearance even when the previous vessel used the same projection', async () => {
+    const graph = testGraph([lineCorridor('bridge', [[2, 6], [28, 6]])]);
+    const low = testSurface(32, 12);
+    const blocked = new Set(Array.from({ length: 12 }, (_, y) => `15:${y}`));
+    const high = testSurface(32, 12, blocked);
+    const original = high.cellAt;
+    high.cellAt = (x, y) => {
+      const cell = original(x, y);
+      return cell.blocked ? { ...cell, reasons: ['structure_clearance'] } : cell;
+    };
+    const options = { graph, start: { x: 2, y: 6 }, end: { x: 28, y: 6 } };
+    expect((await findCorridorBackboneRoute({ ...options, surface: low, vessel: { ...VESSEL, airDraughtM: 3 } })).route)
+      .not.toBeNull();
+    expect((await findCorridorBackboneRoute({ ...options, surface: high, vessel: { ...VESSEL, airDraughtM: 8 } })).route)
+      .toBeNull();
+  });
+
+  it('matches Dijkstra on oblique and fractional graph edges', async () => {
+    const graph = testGraph([
+      lineCorridor('diagonal', [[4.4, 7.2], [25.2, 15.4], [53.1, 21.3]]),
+      lineCorridor('alternate', [[6.2, 5.2], [46.7, 23.2], [54.1, 22.8]]),
+    ]);
+    const surface = testSurface(60, 30);
+    for (const y of [2, 7, 14, 21]) {
+      const options = { graph, start: { x: 2, y }, end: { x: 55, y: 23 }, vessel: VESSEL };
+      const a = await findCorridorBackboneRoute({ ...options, surface });
+      const d = await findCorridorBackboneRoute({ ...options, surface: { ...surface, minimumCostMultiplier: 0 } });
+      expect(a.route!.totalCost).toBeCloseTo(d.route!.totalCost, 9);
+    }
+  });
+
+  it('reuses the previous distance bound after a block with asymmetric lanes and portals', async () => {
+    const graph = testGraph([
+      lineCorridor('lane', [[5.2, 6], [18, 8], [31.3, 6]]),
+      lineCorridor('alternate', [[4, 12], [30, 12]]),
+    ]);
+    const options = { graph, vessel: VESSEL, start: { x: 1, y: 6 }, end: { x: 36, y: 6 } };
+    const surface = testSurface(40, 15);
+    surface.transitionCostMultiplier = (from, to) => to.y < from.y ? 3 : 1;
+    surface.transitionDetails = (from, to) => ({
+      costMultiplier: to.x < from.x ? 5 : 1, risk: 'clear', reasons: [], sourceIds: [],
+    });
+    surface.transitionAllowed = (from, to) => !(from.x === 32 && to.x === 33 && to.y === 6);
+    const first = await findCorridorBackboneRoute({ ...options, surface });
+    expect(first.startDistanceBound).toBeDefined();
+    for (const obstacle of [{ x: 34, y: 6 }, { x: 18, y: 8 }]) {
+      const changed = { ...surface, cellAt(x: number, y: number) {
+        return x === obstacle.x && y === obstacle.y
+          ? { ...surface.cellAt(x, y), blocked: true, reasons: ['hazard'] } : surface.cellAt(x, y);
+      } };
+      const retry = await findCorridorBackboneRoute({ ...options, surface: changed, startDistanceBound: first.startDistanceBound });
+      const reference = await findCorridorBackboneRoute({ ...options, surface: { ...changed, minimumCostMultiplier: 0 } });
+      expect(retry.route!.totalCost).toBeCloseTo(reference.route!.totalCost, 9);
+      expect(retry.route!.path[0]).toMatchObject(options.start);
+      expect(retry.route!.path.at(-1)).toMatchObject(options.end);
+      expect(retry.route!.path).not.toContainEqual(expect.objectContaining(obstacle));
+    }
+  });
+
   it('kasutab sama ala järgmisel päringul valmis graafiprojektsiooni uuesti', async () => {
     const graph = testGraph([lineCorridor('cached', [[5, 7], [25, 7]])]);
     const firstBase = testSurface(30, 15);
@@ -381,10 +440,11 @@ function testGraph(corridors: RoutingCorridor[]) {
   );
 }
 
-function hasRepeatedPoint(path: readonly GridPoint[]): boolean {
+function hasRepeatedPoint(path: readonly (GridPoint & { position?: [number, number] })[]): boolean {
   const seen = new Set<string>();
   for (const point of path) {
-    const key = `${point.x}:${point.y}`;
+    const [x, y] = point.position ?? [point.x, point.y];
+    const key = `${x}:${y}`;
     if (seen.has(key)) return true;
     seen.add(key);
   }

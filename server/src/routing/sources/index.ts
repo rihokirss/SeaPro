@@ -4,7 +4,7 @@ import { loadEstonianRoutingData } from './estonia.js';
 import { loadEstonianRoutingWarnings } from './estoniaWarnings.js';
 import { loadEstonianExerciseAreas, preferOfficialExerciseAreas } from './estoniaExerciseAreas.js';
 import { loadFinnishRoutingWarnings } from './finlandWarnings.js';
-import { loadFinnishRoutingData } from './finland.js';
+import { loadFinnishFaultWarnings, loadFinnishRoutingData } from './finland.js';
 import { loadOsmRoutingData } from './osm.js';
 
 export type {
@@ -77,32 +77,18 @@ export async function loadRoutingVectorData(
   // katte režiimi — otsing muudab vastava ala tundmatuks, mitte ei sure —
   // ja mahajäänud päring jookseb taustal lõpuni ning soojendab cache'i
   // järgmiseks katseks.
-  const [estonia, estonianWarnings, finland, finnishWarnings, osm, exerciseAreas] = await Promise.all([
+  const [estonia, finland, osm, [estonianWarnings, finnishWarnings, exerciseAreas]] = await Promise.all([
     timedSource('transpordiamet_his', () => withSourceBudget(loadEstonianRoutingData(bbox), () => ({
       hazards: [], corridors: [], surveyAreas: [], harbours: [],
       source: budgetExceededMeta('transpordiamet-his',
         'Transpordiamet, Hüdrograafia infosüsteem',
         'https://his.vta.ee:8443/HIS/WFS'),
     })), onPhase),
-    timedSource('transpordiamet_warnings', () => withSourceBudget(
-      loadEstonianRoutingWarnings(bbox, departureTime), () => ({
-        warnings: [],
-        source: budgetExceededMeta('transpordiamet-warnings',
-          'Transpordiamet, navigatsioonihoiatused',
-          'https://gis.transpordiamet.ee/arcgis/rest/services/Navigatsioonihoiatused/Nav_hoiatused_avalik/MapServer'),
-      })), onPhase),
     timedSource('vaylavirasto_wfs', () => withSourceBudget(
       loadFinnishRoutingData(bbox, departureTime), () => ({
         hazards: [], corridors: [], restrictions: [], warnings: [],
         source: budgetExceededMeta('vaylavirasto-wfs',
           'Väylävirasto avoin WFS', 'https://vayla.fi/vaylista/aineistot/avoindata'),
-      })), onPhase),
-    timedSource('traficom_warnings', () => withSourceBudget(
-      loadFinnishRoutingWarnings(bbox, departureTime), () => ({
-        warnings: [],
-        source: budgetExceededMeta('traficom-warnings',
-          'Traficom / Fintraffic, navigational warnings',
-          'https://julkinen.traficom.fi/inspirepalvelu/avoin/wfs'),
       })), onPhase),
     timedSource('openstreetmap_overpass', () => withSourceBudget(loadOsmRoutingData(bbox), () => ({
       hazards: [], corridors: [], restrictions: [], harbours: [],
@@ -110,11 +96,7 @@ export async function loadRoutingVectorData(
         '© OpenStreetMap contributors / OpenSeaMap seamarks',
         'https://www.openstreetmap.org/copyright'),
     })), onPhase),
-    timedSource('transpordiamet_exercise_areas', () => withSourceBudget(loadEstonianExerciseAreas(bbox), () => ({
-      areas: [], warnings: [], source: budgetExceededMeta('transpordiamet-exercise-areas',
-        'Transpordiamet, laskealad',
-        'https://gis.transpordiamet.ee/arcgis/rest/services/Navigatsioonihoiatused/Laskealad/MapServer'),
-    })), onPhase),
+    liveNotices(bbox, departureTime, onPhase),
   ]);
 
   return {
@@ -138,6 +120,45 @@ export async function loadRoutingVectorData(
       osm.source,
       exerciseAreas.source,
     ],
+  };
+}
+
+function liveNotices(bbox: BBox, departureTime: string, onPhase?: (name: string, ms: number) => void) {
+  return Promise.all([
+    timedSource('transpordiamet_warnings', () => withSourceBudget(
+      loadEstonianRoutingWarnings(bbox, departureTime), () => ({
+        warnings: [],
+        source: budgetExceededMeta('transpordiamet-warnings',
+          'Transpordiamet, navigatsioonihoiatused',
+          'https://gis.transpordiamet.ee/arcgis/rest/services/Navigatsioonihoiatused/Nav_hoiatused_avalik/MapServer'),
+      })), onPhase),
+    timedSource('traficom_warnings', () => withSourceBudget(
+      loadFinnishRoutingWarnings(bbox, departureTime), () => ({
+        warnings: [],
+        source: budgetExceededMeta('traficom-warnings',
+          'Traficom / Fintraffic, navigational warnings',
+          'https://julkinen.traficom.fi/inspirepalvelu/avoin/wfs'),
+      })), onPhase),
+    timedSource('transpordiamet_exercise_areas', () => withSourceBudget(loadEstonianExerciseAreas(bbox), () => ({
+      areas: [], warnings: [], source: budgetExceededMeta('transpordiamet-exercise-areas',
+        'Transpordiamet, laskealad',
+        'https://gis.transpordiamet.ee/arcgis/rest/services/Navigatsioonihoiatused/Laskealad/MapServer'),
+    })), onPhase),
+  ]);
+}
+
+export async function loadDynamicRoutingData(bbox: BBox, departureTime: string): Promise<RoutingVectorData> {
+  const [notices, faults] = await Promise.all([
+    liveNotices(bbox, departureTime),
+    withSourceBudget(loadFinnishFaultWarnings(bbox), () => ({
+      warnings: [], source: budgetExceededMeta('vaylavirasto-faults', 'Väylävirasto AToN faults', 'https://vayla.fi/'),
+    })),
+  ]);
+  const layers = [...notices, faults];
+  return {
+    bbox, hazards: [], corridors: [], restrictions: [], surveyAreas: [], harbours: [],
+    warnings: sortById(layers.flatMap(layer => layer.warnings)),
+    sources: layers.map(layer => layer.source),
   };
 }
 

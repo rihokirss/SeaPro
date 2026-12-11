@@ -1,7 +1,7 @@
 import { localeTag, useI18n } from '../i18n';
 
 interface Props {
-  nextIndex: number;
+  nextIndex?: number;
   distanceToNextM: number;
   bearing: number;
   crossTrackM: number;
@@ -18,7 +18,7 @@ interface Props {
 export function NavigationBar(props: Props) {
   const { t, lang } = useI18n();
   return <div className={`nav-bar${props.warning ? ' is-warning' : ''}`} role="region" aria-label={t('nav.title')}>
-    <div><span>{t('nav.next')}</span><strong>{props.nextIndex + 1} · {(props.distanceToNextM / 1852).toFixed(2)} NM</strong></div>
+    <div><span>{t('nav.next')}</span><strong>{props.nextIndex === undefined ? '' : `${props.nextIndex + 1} · `}{(props.distanceToNextM / 1852).toFixed(2)} NM</strong></div>
     <div><span>{t('nav.bearing')}</span><strong>{Math.round(props.bearing)}°</strong></div>
     <div><span>{t('nav.crossTrack')}</span><strong>{Math.round(props.crossTrackM)} m</strong></div>
     <div><span>{t('nav.remaining')}</span><strong>{props.remainingNm.toFixed(1)} NM</strong></div>

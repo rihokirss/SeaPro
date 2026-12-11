@@ -1,3 +1,4 @@
+import { runRoutingWorker } from './workerClient.js';
 import { createHash } from 'node:crypto';
 import type {
   BBox,
@@ -13,19 +14,19 @@ import { bearingDegrees, distanceMetres, routeDistanceNm } from '@seapro/shared'
 import { config } from '../config.js';
 import {
   buildRoutingCostSurface,
+  corridorFitsVessel,
   createRoutingProjection,
   isSmallCraftRoutingProfile,
   type RoutingCellDetails,
   type RoutingCostSurface,
 } from './costSurface.js';
-import { findCorridorBackboneRoute } from './corridorGraph.js';
+import { findCorridorBackboneRoute, type StartDistanceBound } from './corridorGraph.js';
 import {
   fetchRoutingDepthRaster,
-  RoutingDepthState,
-  routingDepthAt,
   type RoutingDepthRaster,
 } from './depthRaster.js';
-import { isWithinRoutingServicePosition } from './coverage.js';
+import { fineRevalidateSegments } from './fineValidation.js';
+export { fineRevalidateSegments } from './fineValidation.js';
 import {
   ROUTING_COST_MULTIPLIERS,
   type GridPoint,
@@ -50,16 +51,16 @@ import {
 import {
   appendPositionedPoint,
   describeRouteGeometry,
-  pointSegmentDistance,
   type PositionedGridPoint,
 } from './segments.js';
 import { simplifyPath } from './simplify.js';
 import {
+  loadDynamicRoutingData,
   loadRoutingVectorData,
 } from './sources/index.js';
 import type { Position, RoutingSourceMeta, RoutingVectorData } from './sourceTypes.js';
-import { loadEstonianExerciseAreas, preferOfficialExerciseAreas } from './sources/estoniaExerciseAreas.js';
-import { loadRoutingWaterMask, routingWaterAt, type RoutingWaterMask } from './waterMask.js';
+import { preferOfficialExerciseAreas } from './sources/estoniaExerciseAreas.js';
+import { loadRoutingWaterMask, type RoutingWaterMask } from './waterMask.js';
 
 const MAX_ENDPOINT_SNAP_M = 1_852;
 // ~2 lisalahtrit 5x koridoris või 10 lahtrit tavavees: piisav kulupiiride
@@ -77,7 +78,6 @@ const NAVIGATION_SIMPLIFY_PROFILES = [
 ] as const;
 const STRAIGHT_NAVIGATION_TURN_DEG = 2;
 const BACKBONE_CONTINUITY_TOLERANCE_M = 2;
-const FINE_REVALIDATION_STEP_M = 10;
 const MIN_ENDPOINT_COMPONENT_CELLS = 64;
 const PREPARED_GRAPH_MAX_CELLS = 1_200_000;
 const REFINED_MAX_CELLS = 2_400_000;
@@ -134,18 +134,28 @@ export async function planRoute(
   const instrumentation = options.instrumentation;
   const totalStartedAt = performance.now();
   try {
-  deadline.checkpoint();
-  const directDistanceM = distanceMetres(request.start, request.end);
-  const planningBbox = options.bbox ?? routePlanningBbox(request, directDistanceM);
-  const snapshotStartedAt = performance.now();
-  const snapshot = options.snapshot ?? await deadline.waitFor(loadRoutingSnapshot(
-    planningBbox,
-    request.departureTime,
-    instrumentation,
-    request,
-  ));
-  instrumentation?.phase('snapshot_load', performance.now() - snapshotStartedAt);
-  deadline.checkpoint();
+    deadline.checkpoint();
+    const directDistanceM = distanceMetres(request.start, request.end);
+    const bbox = options.bbox ?? routePlanningBbox(request, directDistanceM);
+    if (options.snapshot) return await planOnSnapshot(request, bbox, options.snapshot, deadline, instrumentation);
+
+    const started = performance.now();
+    const layers = await deadline.waitFor(loadRoutingLayers(bbox, request.departureTime, instrumentation, request));
+    instrumentation?.phase('snapshot_load', performance.now() - started);
+    return await runRoutingWorker(request, bbox, layers, deadline.remainingMs(), deadline.signal, instrumentation);
+  } finally {
+    instrumentation?.phase('total', performance.now() - totalStartedAt);
+    deadline.dispose();
+  }
+}
+
+async function planOnSnapshot(
+  request: RoutePlanRequest,
+  planningBbox: BBox,
+  snapshot: RoutingSnapshot,
+  deadline: PlanningDeadline,
+  instrumentation?: RoutingInstrumentation,
+): Promise<RoutePlanResponse> {
   const sources = snapshotSources(snapshot);
 
   if (snapshot.depth.source.coverage === 'missing') {
@@ -188,11 +198,21 @@ export async function planRoute(
   const derivedEndAccess = accessFromResult(endAccessResult);
   // Graafi kuuluvad keskjooned tulevad kulupinnale valmis graafist; sama
   // sobivusreegel elab preparedGraph.ts-is, et graaf ja filter ei lahkneks.
+  const incompatibleEdges = snapshot.preparedGraph?.edges.flatMap((edge) => {
+    if (!edge.official || corridorFitsVessel(edge, request)) return [];
+    const graph = snapshot.preparedGraph!;
+    return [{
+      ...edge, source: edge.sourceIds[0]!, kind: 'fairway' as const, geometryRole: 'centreline' as const,
+      geometry: { type: 'LineString' as const, coordinates: [graph.nodes[edge.from]!.position, graph.nodes[edge.to]!.position] },
+      fetchedAt: graph.builtAt, stale: false,
+    }];
+  }) ?? [];
   const routingVectors: RoutingVectorData = {
     ...snapshot.vectors,
     corridors: [
       ...snapshot.vectors.corridors.filter((corridor) => !snapshot.preparedGraph
         || !eligibleCorridor(corridor)),
+      ...incompatibleEdges,
       ...(derivedStartAccess ? [derivedStartAccess.corridor] : []),
       ...(derivedEndAccess ? [derivedEndAccess.corridor] : []),
     ],
@@ -326,10 +346,6 @@ export async function planRoute(
     });
   }
   return refined.response;
-  } finally {
-    instrumentation?.phase('total', performance.now() - totalStartedAt);
-    deadline.dispose();
-  }
 }
 
 interface RouteSurfaceAttemptInput {
@@ -403,6 +419,14 @@ async function attemptRouteOnSurface(
     };
   }
 
+  if (start.position[0] === end.position[0] && start.position[1] === end.position[1]) {
+    return {
+      response: { status: 'no_route', sources, issues: [
+        { code: 'endpoints_not_navigable', severity: 'critical' }, ...limitIssues, ...accessDropIssues,
+      ] },
+      refinementEligible: true,
+    };
+  }
   if (!requiredAnchors) {
     return {
       response: {
@@ -489,11 +513,14 @@ async function attemptRouteOnSurface(
     );
     instrumentation?.phase('prepare_candidate', performance.now() - prepareStartedAt, { attempt });
     if (prepared.status !== 'blocked') break;
+    instrumentation?.phase('fine_block', 0, { lon: prepared.position[0], lat: prepared.position[1] });
     if (attempt === 3) break;
 
     const blockedPoint = gridPointAt(activeSurface, prepared.position);
     if (requiredAnchors.some((anchor) => sameGridPoint(anchor, blockedPoint))) break;
-    fineBlockedCells.add(blockedPoint.y * activeSurface.width + blockedPoint.x);
+    const blockedId = blockedPoint.y * activeSurface.width + blockedPoint.x;
+    if (fineBlockedCells.has(blockedId)) break;
+    fineBlockedCells.add(blockedId);
     activeSurface = withFineBlockedCells(surface, fineBlockedCells);
     result = await findPathThrough(
       activeSurface,
@@ -501,6 +528,7 @@ async function attemptRouteOnSurface(
       deadline,
       instrumentation,
       corridorBackboneLeg(activeSurface, start, end, startAccess, endAccess, preparedGraph, request),
+      result.startDistanceBound,
     );
     deadline.checkpoint();
     if (result.status === 'not_found') {
@@ -538,6 +566,9 @@ async function attemptRouteOnSurface(
       },
       refinementEligible: false,
     };
+  }
+  if (result.status === 'found') {
+    instrumentation?.phase('accepted_path', 0, { totalCost: result.totalCost * activeSurface.projection.cellSizeM });
   }
   const { coordinates, segments, navigationPath } = prepared;
   const issues = dedupeIssues([
@@ -606,69 +637,57 @@ export async function loadRoutingSnapshot(
   instrumentation?: RoutingInstrumentation,
   vessel?: RoutePlanRequest,
 ): Promise<RoutingSnapshot> {
-  // Valmis graaf sisaldab väikelaeva jaoks kogu päringu ajal vajaminevat
-  // keskjoonte võrku. Vana koondlaadija küsib lisaks samu keskjooni HIS-ist,
-  // Väylä WFS-ist ja Overpassist ning võib ühe puuduva OSM-paani taga 30 s
-  // oodata. Väikelaeva valitud graafiosal neid rasterpiiranguid niikuinii ei
-  // rakendata; graafivälised algus-, lõpp- ja katkestusühendused kontrollitakse
-  // jätkuvalt rannajoone ja sügavusrastri vastu.
-  const preparedFastPath = vessel !== undefined && isSmallCraftRoutingProfile(vessel);
+  const layers = await loadRoutingLayers(bbox, departureTime, instrumentation, vessel);
+  return completeRoutingSnapshot(layers);
+}
+
+export async function completeRoutingSnapshot(layers: RoutingSnapshot): Promise<RoutingSnapshot> {
+  let graph: PreparedRoutingGraph | null;
+  try {
+    graph = await loadPreparedRoutingGraph(undefined, layers.vectors.bbox);
+  } catch (error) {
+    throw new RoutingDataUnavailableError(String(error), ['routing-graph']);
+  }
+  if (!graph) throw new RoutingDataUnavailableError('Routingugraafi faili ei leitud', ['routing-graph']);
+  return { ...layers, vectors: withPreparedRoutingSupport(layers.vectors, graph.routingSupport), preparedGraph: graph };
+}
+
+async function loadRoutingLayers(
+  bbox: BBox,
+  departureTime: string,
+  instrumentation?: RoutingInstrumentation,
+  vessel?: RoutePlanRequest,
+): Promise<RoutingSnapshot> {
+  const [south, west, north, east] = config.routingGraphBbox;
+  const preparedFastPath = vessel !== undefined && isSmallCraftRoutingProfile(vessel)
+    && bbox[0] >= south && bbox[1] >= west && bbox[2] <= north && bbox[3] <= east;
   const vectorLoader = preparedFastPath
-    ? loadEstonianExerciseAreas(bbox).then((areas) => ({
-      ...emptyRoutingVectorData(bbox), warnings: areas.warnings, sources: [areas.source],
-    }))
+    ? loadDynamicRoutingData(bbox, departureTime)
     : loadRoutingVectorData(
       bbox,
       departureTime,
       (name, ms) => instrumentation?.phase(`snapshot.vector.${name}`, ms),
     );
-  const [depth, water, vectors, preparedGraph] = await Promise.allSettled([
+  const [depth, water, vectors] = await Promise.allSettled([
     timedSnapshotPart('depth', () => fetchRoutingDepthRaster(bbox), instrumentation),
     timedSnapshotPart('water', () => loadRoutingWaterMask(bbox), instrumentation),
     timedSnapshotPart('vectors', () => vectorLoader, instrumentation),
-    timedSnapshotPart('prepared_graph', () => loadPreparedRoutingGraph(), instrumentation),
   ]);
   const unavailable: string[] = [];
   if (depth.status === 'rejected') unavailable.push('emodnet-depth');
   if (water.status === 'rejected') unavailable.push('openfreemap-water');
   if (vectors.status === 'rejected') unavailable.push('routing-vectors');
-  if (preparedGraph.status === 'rejected'
-    || (preparedGraph.status === 'fulfilled' && preparedGraph.value === null)) {
-    unavailable.push('routing-graph');
-  }
   if (unavailable.length) {
-    const failures = [depth, water, vectors, preparedGraph]
+    const failures = [depth, water, vectors]
       .flatMap((result) => result.status === 'rejected'
         ? [result.reason instanceof Error ? result.reason.message : String(result.reason)]
         : []);
-    if (preparedGraph.status === 'fulfilled' && preparedGraph.value === null) {
-      failures.push(`Routingugraafi faili ei leitud: ${config.routingGraphFile}`);
-    }
     throw new RoutingDataUnavailableError(failures.join('; '), unavailable);
   }
   if (depth.status !== 'fulfilled' || water.status !== 'fulfilled' || vectors.status !== 'fulfilled') {
     throw new RoutingDataUnavailableError('Marsruudi snapshot jäi poolikuks', unavailable);
   }
-  const graph = preparedGraph.status === 'fulfilled' ? preparedGraph.value : null;
-  return {
-    depth: depth.value,
-    water: water.value,
-    vectors: withPreparedRoutingSupport(vectors.value, graph?.routingSupport),
-    preparedGraph: graph,
-  };
-}
-
-function emptyRoutingVectorData(bbox: BBox): RoutingVectorData {
-  return {
-    bbox: [...bbox],
-    hazards: [],
-    corridors: [],
-    restrictions: [],
-    warnings: [],
-    surveyAreas: [],
-    harbours: [],
-    sources: [],
-  };
+  return { depth: depth.value, water: water.value, vectors: vectors.value };
 }
 
 function withPreparedHarbourAccessSupport(
@@ -680,7 +699,7 @@ function withPreparedHarbourAccessSupport(
     ...vectors,
     // Runtime-andmed on värskemad ja kirjutavad sama id-ga graafitoe üle.
     harbours: mergeFeatures(support.harbours, vectors.harbours ?? []),
-    hazards: mergeFeatures(support.hazards, vectors.hazards),
+    hazards: mergeFeatures(support.hazards, vectors.hazards.filter(hazard => hazard.kind === 'physical_aid')),
     corridors: mergeFeatures(support.corridors, vectors.corridors),
   };
 }
@@ -690,15 +709,26 @@ function withPreparedRoutingSupport(
   support: PreparedRoutingGraph['routingSupport'] | undefined,
 ): RoutingVectorData {
   if (!support) return vectors;
+  const [south, west, north, east] = support.bbox;
+  const complete = vectors.bbox[0] >= south && vectors.bbox[1] >= west
+    && vectors.bbox[2] <= north && vectors.bbox[3] <= east;
+  const preparedSources = support.sources.map((source): RoutingSourceMeta => {
+    const ageSeconds = Math.max(source.ageSeconds, (Date.now() - Date.parse(source.fetchedAt)) / 1000);
+    const stale = source.stale || ageSeconds > 7 * 86400;
+    if (!complete && source.coverage === 'complete' && source.status !== 'outside_coverage') {
+      return { ...source, ageSeconds, stale, coverage: 'partial', status: 'partial' };
+    }
+    return { ...source, ageSeconds, stale, status: stale && source.status === 'ok' ? 'stale' : source.status };
+  });
   return {
     ...vectors,
-    hazards: mergeFeatures(support.hazards, vectors.hazards),
+    hazards: vectors.hazards.length ? mergeFeatures(support.hazards, vectors.hazards) : support.hazards,
     corridors: mergeFeatures(support.corridors, vectors.corridors),
     restrictions: preferOfficialExerciseAreas(mergeFeatures(support.restrictions, vectors.restrictions),
       vectors.warnings.flatMap((warning) => warning.kind === 'exercise_area'
         && (warning.geometry.type === 'Polygon' || warning.geometry.type === 'MultiPolygon')
         ? [{ id: warning.id, name: warning.name ?? '', geometry: warning.geometry }] : [])),
-    sources: mergeFeatures(support.sources, vectors.sources),
+    sources: mergeFeatures(preparedSources, vectors.sources),
   };
 }
 
@@ -750,7 +780,9 @@ function snapToNavigableCell(
     allowed: endpointEscapePredicate(surface),
   });
   if (!snapped) return null;
-  const position = surface.toPosition(snapped.point);
+  const raw = surface.toGrid(requested);
+  const position: Position = snapped.point.x === Math.round(raw.x) && snapped.point.y === Math.round(raw.y)
+    ? [requested.lon, requested.lat] : surface.toPosition(snapped.point);
   const distanceM = distanceMetres(requested, { lon: position[0], lat: position[1] });
   return distanceM <= MAX_ENDPOINT_SNAP_M
     ? { point: snapped.point, position, distanceM }
@@ -1138,6 +1170,7 @@ interface CorridorBackboneLeg {
 }
 
 type RoutedPathResult = PathSearchFailure | {
+  startDistanceBound?: StartDistanceBound;
   status: 'found';
   path: PositionedGridPoint[];
   totalCost: number;
@@ -1152,11 +1185,15 @@ async function findPathThrough(
   deadline: PlanningDeadline,
   instrumentation?: RoutingInstrumentation,
   backbone?: CorridorBackboneLeg,
+  previousBound?: StartDistanceBound,
 ): Promise<RoutedPathResult> {
-  if (anchors.length < 2) throw new RangeError('Routing anchors require start and end');
+  if (anchors.length === 1) {
+    return { status: 'found', path: [anchors[0]!], protectedPoints: [], trustedPaths: [], totalCost: 0, expandedNodes: 0 };
+  }
   const path: PositionedGridPoint[] = [];
   const protectedPoints: PositionedGridPoint[] = [];
   const trustedPaths: PreparedPathLine[] = [];
+  let startDistanceBound: StartDistanceBound | undefined;
   let totalCost = 0;
   let expandedNodes = 0;
   const searchExpiresAt = performance.now()
@@ -1174,12 +1211,13 @@ async function findPathThrough(
       const attempt = await findCorridorBackboneRoute({
         surface,
         graph: backbone.graph,
+        startDistanceBound: previousBound,
         vessel: backbone.vessel,
         start: from,
         end: to,
         checkpoint: deadline.checkpoint,
         signal: deadline.signal,
-        timeoutMs: Math.min(20_000, deadline.remainingMs()),
+        timeoutMs: Math.max(0, searchExpiresAt - performance.now()),
         maxExpandedNodes: remainingNodes,
       });
       instrumentation?.phase('corridor_graph', performance.now() - backboneStartedAt, {
@@ -1192,6 +1230,7 @@ async function findPathThrough(
       });
       expandedNodes += attempt.expandedNodes;
       if (attempt.route) {
+        startDistanceBound = attempt.startDistanceBound;
         totalCost += attempt.route.totalCost;
         for (const point of attempt.route.path) appendPositionedPoint(path, point);
         for (const point of attempt.route.protectedPoints) {
@@ -1206,14 +1245,8 @@ async function findPathThrough(
         }
         continue;
       }
-      // Valmis graafi väikelaevarežiimis ei tohi ebaõnnestunud graafikatset
-      // asendada kogu A–B ulatuses tavalise võre-A*-ga. Just see vana fallback
-      // joonistas pikkadel lõikudel nähtava routinguvõrgu kõrvale oma tee.
-      // Peenvõrk võib allpool endiselt aidata lokaalse algus-/lõppühenduse või
-      // päris graafikatkestuse leidmisel, kuid põhilõik peab tulema graafist.
-      if (isSmallCraftRoutingProfile(backbone.vessel)) {
-        return { status: 'not_found', reason: 'no_route', expandedNodes };
-      }
+      if (attempt.failure) return { status: 'not_found', reason: attempt.failure, expandedNodes };
+      // No eligible graph edges in this window. The ordinary grid is still usable.
       remainingNodes = Math.max(0, config.routingSearchMaxNodes - expandedNodes);
       if (remainingNodes === 0) {
         return { status: 'not_found', reason: 'node_limit', expandedNodes };
@@ -1248,6 +1281,7 @@ async function findPathThrough(
     expandedNodes,
     protectedPoints,
     trustedPaths,
+    startDistanceBound,
   };
 }
 
@@ -1317,7 +1351,7 @@ type PreparedRouteCandidate =
       segments: RoutePlanSegment[];
       navigationPath: GridPoint[];
     }
-  | { status: 'blocked'; reason: 'land' | 'known_shallow'; position: [number, number] }
+  | { status: 'blocked'; reason: 'land' | 'known_shallow' | 'vector_obstacle'; position: [number, number] }
   | { status: 'invalid'; code: 'route_geometry_too_complex' | 'route_waypoint_limit' };
 
 function prepareRouteCandidate(
@@ -1856,126 +1890,6 @@ function navigationWaypoints(
       ...(index === 0 ? { name: 'A' } : index === path.length - 1 ? { name: 'B' } : {}),
     };
   });
-}
-
-type FineValidationResult =
-  | { status: 'valid'; segments: RoutePlanSegment[] }
-  | { status: 'blocked'; reason: 'land' | 'known_shallow'; position: [number, number] };
-
-/**
- * Võre on otsinguindeks, mitte lõplik ohutustõend. Kontrollime tagastatava
- * joone 10 m sammuga uuesti otse lähterasteritest. Peidetud maa/madalik
- * sulgeb tulemuse; vahepealne NoData muudab ainult vastava lõigu unknown'iks.
- */
-export function fineRevalidateSegments(
-  snapshot: RoutingSnapshot,
-  surface: RoutingCostSurface,
-  input: readonly RoutePlanSegment[],
-  checkpoint: () => void,
-  trustedBackbones: ReadonlyArray<readonly PositionedGridPoint[]> = [],
-): FineValidationResult {
-  const segments = input.map((segment) => ({
-    ...segment,
-    reasons: [...segment.reasons],
-    sourceIds: [...segment.sourceIds],
-  }));
-  const trustedBackboneGrids = trustedBackbones.map((backbone) => backbone.map((point) =>
-    point.position
-      ? surface.toGrid({ lon: point.position[0], lat: point.position[1] })
-      : point));
-  let sampleCount = 0;
-  for (const segment of segments) {
-    const lengthM = distanceMetres(
-      { lon: segment.from[0], lat: segment.from[1] },
-      { lon: segment.to[0], lat: segment.to[1] },
-    );
-    const steps = Math.max(1, Math.ceil(lengthM / FINE_REVALIDATION_STEP_M));
-    const reasons = new Set(segment.reasons);
-    const sourceIds = new Set(segment.sourceIds);
-    let minDepthM = segment.minDepthM ?? Number.POSITIVE_INFINITY;
-
-    for (let index = 0; index <= steps; index++) {
-      if ((sampleCount++ & 1_023) === 0) checkpoint();
-      const ratio = index / steps;
-      const lon = segment.from[0] + (segment.to[0] - segment.from[0]) * ratio;
-      const lat = segment.from[1] + (segment.to[1] - segment.from[1]) * ratio;
-      const water = routingWaterAt(snapshot.water, lon, lat);
-      const grid = surface.toGrid({ lon, lat });
-      const cellX = Math.max(0, Math.min(surface.width - 1, Math.round(grid.x)));
-      const cellY = Math.max(0, Math.min(surface.height - 1, Math.round(grid.y)));
-      const cell = surface.detailsAt(cellX, cellY);
-      // Usaldatud pind märgib selgroolahtrid niikuinii; O(1) põhjusekontroll
-      // käib enne kallist iga-serva polüjooneskanni, mis jääb harvaks varuks.
-      const trustedCellOverride = surface.trustPublishedRoutes
-        && !cell.blocked
-        && (cell.reasons.includes('official_corridor')
-          || cell.reasons.includes('recommended_route'))
-        && !cell.reasons.includes('hazard')
-        && !cell.reasons.includes('restricted_area');
-      const publishedRouteOverride = trustedCellOverride || (surface.trustPublishedRoutes
-        && trustedBackboneGrids.some((backbone) => pointNearPolyline(grid, backbone, 0.75)));
-      const harbourAccessOverride = !cell.blocked
-        && cell.reasons.includes('harbour_access')
-        && !cell.reasons.includes('official_corridor_limit')
-        && !cell.reasons.includes('hazard')
-        && !cell.reasons.includes('restricted_area');
-      if (water === false && !harbourAccessOverride && !publishedRouteOverride) {
-        return { status: 'blocked', reason: 'land', position: [lon, lat] };
-      }
-      const officialOverride = publishedRouteOverride || (!cell.blocked
-        && cell.reasons.includes('official_corridor')
-        && !cell.reasons.includes('official_corridor_limit')
-        && !cell.reasons.includes('depth_unknown')
-        && !cell.reasons.includes('known_shallow')
-        && !cell.reasons.includes('land'));
-      const depth = routingDepthAt(snapshot.depth, lon, lat);
-      if (!officialOverride && (depth.state === RoutingDepthState.Land
-        || (depth.state === RoutingDepthState.Water
-          && depth.depthM !== null && depth.depthM < surface.requiredDepthM))) {
-        return {
-          status: 'blocked',
-          reason: depth.state === RoutingDepthState.Land ? 'land' : 'known_shallow',
-          position: [lon, lat],
-        };
-      }
-      if (!officialOverride && depth.state === RoutingDepthState.Water && depth.depthM !== null) {
-        minDepthM = Math.min(minDepthM, depth.depthM);
-        if (depth.depthM < surface.requiredDepthM + 0.5) reasons.add('low_clearance');
-      }
-      if (water === null) {
-        reasons.add('water_mask_unknown');
-        sourceIds.add('openfreemap-water');
-      }
-      if (!officialOverride && (depth.state === RoutingDepthState.NoData || depth.depthM === null)) {
-        reasons.add('depth_unknown');
-        sourceIds.add('emodnet-depth');
-      }
-      if (!isWithinRoutingServicePosition(lon, lat)) reasons.add('official_coverage_unknown');
-    }
-
-    segment.reasons = [...reasons].sort();
-    segment.sourceIds = [...sourceIds].sort();
-    segment.minDepthM = Number.isFinite(minDepthM) ? minDepthM : null;
-    if (reasons.has('water_mask_unknown') || reasons.has('depth_unknown')
-      || reasons.has('official_coverage_unknown')) segment.assessment = 'unknown';
-    else if (segment.assessment === 'clear' && reasons.has('low_clearance')) segment.assessment = 'caution';
-  }
-  return { status: 'valid', segments };
-}
-
-function pointNearPolyline(
-  point: { x: number; y: number },
-  line: readonly { x: number; y: number }[],
-  tolerance: number,
-): boolean {
-  for (let index = 1; index < line.length; index++) {
-    const from = line[index - 1]!;
-    const to = line[index]!;
-    if (pointSegmentDistance(point.x, point.y, from.x, from.y, to.x, to.y) <= tolerance) {
-      return true;
-    }
-  }
-  return false;
 }
 
 function snapshotSources(snapshot: RoutingSnapshot): RoutePlanSource[] {

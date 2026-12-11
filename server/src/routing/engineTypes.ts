@@ -35,6 +35,8 @@ export interface RoutingGrid {
    */
   readonly minimumCostMultiplier?: number;
   cellAt(x: number, y: number): RoutingCell;
+  /** Fractional grid coordinate of an exact graph vertex or overridden endpoint. */
+  traceCoordinate?(point: GridPoint): GridCoordinate;
   /** Täpne servapiirang, mida jämeda lahtri blokeerimine paisutaks liiga suureks. */
   transitionAllowed?(from: GridPoint, to: GridPoint): boolean;
   /**
@@ -45,6 +47,10 @@ export interface RoutingGrid {
   diagonalCornerTransitionAllowed?(from: GridPoint, to: GridPoint): boolean;
   /** Liikumissuunast sõltuv lisakordaja, näiteks ühesuunalisel liiklusrajal. */
   transitionCostMultiplier?(from: GridPoint, to: GridPoint): number;
+  /** Directional cost and risks at a cell crossed by a longer segment. */
+  transitionDetails?(from: GridCoordinate, to: GridCoordinate, at: GridCoordinate): {
+    costMultiplier: number; risk: RouteRisk; reasons: readonly string[];
+  };
 }
 
 export const ROUTING_COST_MULTIPLIERS = Object.freeze({

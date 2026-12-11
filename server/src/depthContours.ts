@@ -94,18 +94,18 @@ export function depthCoverageUrl(
   options: { resolution?: number; coverage?: 'emodnet:mean' | 'emodnet:mean_atlas_land' } = {},
 ): string {
   const resolution = options.resolution ?? DTM_RESOLUTION;
+  const width = Math.max(1, Math.round((east - west) / resolution));
+  const height = Math.max(1, Math.round((north - south) / resolution));
   const params = new URLSearchParams({
     service: 'WCS',
-    version: '1.0.0',
+    version: '2.0.1',
     request: 'GetCoverage',
-    coverage: options.coverage ?? 'emodnet:mean',
-    crs: 'EPSG:4326',
-    bbox: `${west},${south},${east},${north}`,
-    format: 'GeoTIFF',
-    interpolation: 'bilinear',
-    resx: String(resolution),
-    resy: String(resolution),
+    coverageId: (options.coverage ?? 'emodnet:mean').replace(':', '__'),
+    format: 'image/tiff',
+    scaleSize: `i(${width}),j(${height})`,
   });
+  params.append('subset', `Long(${west},${east})`);
+  params.append('subset', `Lat(${south},${north})`);
   return `${EMODNET_WCS}?${params}`;
 }
 

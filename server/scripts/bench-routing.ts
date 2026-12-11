@@ -8,8 +8,7 @@
  *
  * `capture` laeb elusandmed võrgust ja külmutab need `data/bench/` alla, et
  * `run` oleks võrguta ja deterministlik. `compare` on optimeerimissammude
- * regressioonivärav: geomeetria räsi peab olema identne (või lipuga sama
- * kuluga, mis dokumenteeritakse).
+ * regressioonikontroll: muutunud tee võib olla odavam või väiksema riskiga.
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -18,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import type { BBox, RoutePlanRequest, RoutePlanResponse } from '@seapro/shared';
 import { distanceMetres } from '@seapro/shared';
 import {
+  completeRoutingSnapshot,
   loadRoutingSnapshot,
   planRoute,
   routePlanningBbox,
@@ -90,6 +90,7 @@ interface Fixture {
 }
 
 interface SerializedSnapshot {
+  preparedGraph?: RoutingSnapshot['preparedGraph'];
   depth: Omit<RoutingDepthRaster, 'depths' | 'states'> & { depths: string; states: string };
   water: { zoom: number; tiles: Array<[string, { polygons: [number, number][][][] } | null]>; source: RoutingWaterMask['source'] };
   vectors: RoutingVectorData;
@@ -106,6 +107,9 @@ interface RunResult {
   distanceNm?: number;
   geometryHash?: string;
   totalCost?: number;
+  riskDistanceM?: Record<string, number>;
+  criticalIssues?: string[];
+  snapDistanceM?: [number, number];
   totalMs: number;
   phases: PhaseSample[];
 }
@@ -129,6 +133,7 @@ function serializeSnapshot(snapshot: RoutingSnapshot): SerializedSnapshot {
       tiles: [...snapshot.water.tiles.entries()] as SerializedSnapshot['water']['tiles'],
       source: snapshot.water.source,
     },
+    preparedGraph: snapshot.preparedGraph ?? null,
     vectors: snapshot.vectors,
   };
 }
@@ -147,6 +152,7 @@ function deserializeSnapshot(serialized: SerializedSnapshot): RoutingSnapshot {
       tiles: new Map(serialized.water.tiles),
       source: serialized.water.source,
     },
+    preparedGraph: serialized.preparedGraph,
     vectors: serialized.vectors,
   };
 }
@@ -156,7 +162,7 @@ async function capture(name: string): Promise<void> {
   if (!request) throw new Error(`Tundmatu stsenaarium: ${name}. Valikud: ${Object.keys(SCENARIOS).join(', ')}`);
   const bbox = routePlanningBbox(request, distanceMetres(request.start, request.end));
   console.log(`Laen snapshot'i ${name} jaoks, bbox ${bbox.map((v) => v.toFixed(3)).join(',')} ...`);
-  const snapshot = await loadRoutingSnapshot(bbox, request.departureTime);
+  const snapshot = await loadRoutingSnapshot(bbox, request.departureTime, undefined, request);
   const fixture: Fixture = { name, request, bbox, snapshot: serializeSnapshot(snapshot) };
   mkdirSync(BENCH_DIR, { recursive: true });
   const path = join(BENCH_DIR, `${name}.json`);
@@ -267,8 +273,20 @@ async function runScenario(
       run.geometryHash = createHash('sha256')
         .update(JSON.stringify(result.geometry.coordinates))
         .digest('hex');
-      run.totalCost = phases.filter((phase) => phase.name === 'search')
-        .reduce((sum, phase) => sum + (typeof phase.totalCost === 'number' ? phase.totalCost : 0), 0);
+      const cost = phases.findLast(phase => phase.name.endsWith('accepted_path'))?.totalCost;
+      if (typeof cost !== 'number') throw new Error('Valitud marsruudi kulu puudub');
+      run.totalCost = cost;
+      run.riskDistanceM = {};
+      for (const segment of result.segments) {
+        if (segment.assessment === 'clear') continue;
+        const length = distanceMetres({ lon: segment.from[0], lat: segment.from[1] },
+          { lon: segment.to[0], lat: segment.to[1] });
+        for (const key of [segment.assessment, ...segment.reasons]) {
+          run.riskDistanceM[key] = (run.riskDistanceM[key] ?? 0) + length;
+        }
+      }
+      run.criticalIssues = result.issues.filter(issue => issue.severity === 'critical').map(issue => issue.code);
+      run.snapDistanceM = [result.endpoints.start.distanceM, result.endpoints.end.distanceM];
     }
     runs.push(run);
     console.log(`  #${iteration + 1}: ${result.status} ${run.distanceNm?.toFixed(1) ?? '-'} NM, ${totalMs.toFixed(0)} ms`);
@@ -279,7 +297,7 @@ async function runScenario(
 }
 
 function printPhaseTable(report: RunReport): void {
-  const median = report.runs[Math.floor(report.runs.length / 2)] ?? report.runs[0]!;
+  const median = report.runs.find(run => run.totalMs === report.medianTotalMs)!;
   const byPhase = new Map<string, { ms: number; count: number; meta: PhaseSample }>();
   for (const phase of median.phases) {
     const entry = byPhase.get(phase.name) ?? { ms: 0, count: 0, meta: phase };
@@ -311,7 +329,12 @@ async function run(args: string[]): Promise<void> {
     if (!name) throw new Error('--fixture vajab nime');
     const fixture = JSON.parse(readFileSync(join(BENCH_DIR, `${name}.json`), 'utf8')) as Fixture;
     console.log(`Käivitan ${name} (${repeat}x, offline snapshot):`);
-    report = await runScenario(name, fixture.request, fixture.bbox, deserializeSnapshot(fixture.snapshot), repeat);
+    let snapshot = deserializeSnapshot(fixture.snapshot);
+    if (snapshot.preparedGraph === undefined) {
+      snapshot = await completeRoutingSnapshot(snapshot);
+      console.log(`Vana fixture: lisasin kohaliku graafi ${snapshot.preparedGraph!.builtAt}`);
+    }
+    report = await runScenario(name, fixture.request, fixture.bbox, snapshot, repeat);
   } else if (syntheticIndex >= 0) {
     const synthetic = syntheticWorst();
     console.log(`Käivitan ${synthetic.name} (${repeat}x):`);
@@ -336,22 +359,36 @@ function compare(args: string[]): void {
   if (!aPath || !bPath) throw new Error('compare vajab kahte raportifaili');
   const a = JSON.parse(readFileSync(aPath, 'utf8')) as RunReport;
   const b = JSON.parse(readFileSync(bPath, 'utf8')) as RunReport;
+  if (a.scenario !== b.scenario) throw new Error('Võrreldakse erinevaid stsenaariume');
   const aRun = a.runs[0]!;
   const bRun = b.runs[0]!;
   console.log(`${a.scenario}: ${a.medianTotalMs.toFixed(0)} ms -> ${b.medianTotalMs.toFixed(0)} ms`);
-  if (aRun.status !== bRun.status) {
+  const statusImproved = aRun.status === 'advisory' && bRun.status === 'route';
+  if (aRun.status !== bRun.status && !statusImproved) {
     console.error(`STAATUS MUUTUS: ${aRun.status} -> ${bRun.status}`);
     process.exitCode = 1;
     return;
+  }
+  const oldRisk = aRun.riskDistanceM, newRisk = bRun.riskDistanceM;
+  const oldIssues = aRun.criticalIssues, newIssues = bRun.criticalIssues;
+  const oldSnap = aRun.snapDistanceM, newSnap = bRun.snapDistanceM;
+  const riskComparable = oldRisk && newRisk && oldIssues && newIssues && oldSnap && newSnap;
+  let safetyImproved = false;
+  if (riskComparable) {
+    const worse = Object.entries(newRisk).some(([key, metres]) => metres > (oldRisk[key] ?? 0) + 1)
+      || newIssues.some(code => !oldIssues.includes(code))
+      || newSnap.some((metres, index) => metres > oldSnap[index]! + 1);
+    if (worse) throw new Error('Uue marsruudi riski- või otspunktinäitajad halvenesid');
+    safetyImproved = statusImproved || oldIssues.some(code => !newIssues.includes(code))
+      || (['caution', 'unknown'] as const).some(key => (oldRisk[key] ?? 0) > (newRisk[key] ?? 0) + 1);
   }
   if (aRun.geometryHash === bRun.geometryHash) {
     console.log('Geomeetria: identne');
     return;
   }
-  if (allowEqualCost
-    && aRun.totalCost !== undefined && bRun.totalCost !== undefined
-    && Math.abs(aRun.totalCost - bRun.totalCost) <= 1e-9 * Math.max(1, Math.abs(aRun.totalCost))) {
-    console.log(`Geomeetria erineb, kuid kulu on võrdne (${aRun.totalCost}); lubatud --allow-equal-cost lipuga.`);
+  if (riskComparable && aRun.totalCost !== undefined && bRun.totalCost !== undefined
+    && (bRun.totalCost < aRun.totalCost || ((safetyImproved || allowEqualCost) && bRun.totalCost <= aRun.totalCost * (1 + 1e-9)))) {
+    console.log(`Geomeetria muutus. Kulu ${aRun.totalCost} -> ${bRun.totalCost}`);
     return;
   }
   console.error(`GEOMEETRIA ERINEB: kulu ${aRun.totalCost} -> ${bRun.totalCost}`);

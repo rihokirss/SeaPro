@@ -5,6 +5,7 @@ export type RoutingSourceId =
   | 'transpordiamet-warnings'
   | 'transpordiamet-exercise-areas'
   | 'traficom-warnings'
+  | 'vaylavirasto-faults'
   | 'vaylavirasto-wfs'
   | 'openstreetmap-overpass';
 

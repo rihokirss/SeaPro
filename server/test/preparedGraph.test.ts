@@ -1,7 +1,12 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { BBox } from '@seapro/shared';
 import {
   buildPreparedRoutingGraph,
+  loadPreparedRoutingGraph,
+  writePreparedRoutingGraph,
   nearestPreparedGraphTerminal,
   preparedGraphGeoJson,
 } from '../src/routing/preparedGraph.js';
@@ -96,6 +101,27 @@ describe('prepared routing graph', () => {
     expect(graph.routingSupport).toEqual(routingSupport);
   });
 
+  it('loads buffered hazards in source order and keeps the full graph available to builders', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'seapro-hazard-tiles-'));
+    const path = join(dir, 'graph.json');
+    const hazard = (id: string, coordinates: Position, sizeM = 0): RoutingHazard => ({
+      id, kind: 'rock', geometry: { type: 'Point', coordinates }, confidence: 'high',
+      source: 'transpordiamet-his', fetchedAt: FETCHED_AT, stale: false, sizeM,
+    });
+    const nearby = hazard('near', [24.2, 59]);
+    const far = hazard('far', [28, 62]);
+    const boundary = hazard('boundary', [24.305, 59]);
+    const oversized = hazard('large', [24.5, 59], 26_000);
+    const graph = buildPreparedRoutingGraph([], BBOX, FETCHED_AT);
+    graph.routingSupport.hazards = [nearby, far, boundary, oversized];
+    try {
+      await writePreparedRoutingGraph(graph, path);
+      expect((await loadPreparedRoutingGraph(path, 'topology'))!.routingSupport.hazards).toEqual([]);
+      expect((await loadPreparedRoutingGraph(path, BBOX))!.routingSupport.hazards).toEqual([nearby, boundary, oversized]);
+      expect((await loadPreparedRoutingGraph(path))!.routingSupport.hazards).toEqual(graph.routingSupport.hazards);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
   it('preserves source turns and splits real intersections into one shared node', () => {
     const turn: Position = [24.1, 59.05];
     const crossing: Position = [24.15, 59.075];
@@ -149,6 +175,15 @@ describe('prepared routing graph', () => {
     expect(graph.stats.duplicateLines).toBe(1);
     expect(graph.stats.rejectedLines).toBe(1);
     expect(graph.edges.flatMap((edge) => edge.sourceFeatureIds)).toEqual(['valid', 'valid']);
+  });
+
+  it('retains the stricter published draught for duplicate official lines', () => {
+    const first = corridor('a', [[24, 59], [24.1, 59]], true);
+    const graph = buildPreparedRoutingGraph([
+      { ...first, maxDraughtM: 4 }, { ...first, id: 'b', maxDraughtM: 1.2 },
+    ], BBOX, FETCHED_AT);
+    expect(graph.edges.length).toBeGreaterThan(0);
+    expect(graph.edges.every(edge => edge.maxDraughtM === 1.2)).toBe(true);
   });
 
   it('returns only view-intersecting edges for the comparison layer', () => {

@@ -164,8 +164,13 @@ routingupäring jäetakse hoolduse ajal vahele, saab liiklusskeemi võtta samast
 cache-kirjest, mida kasutab ka kaardikiht, näiteks:
 
 ```bash
-npm run data:routing-graph -- --skip-osm --traffic-bbox=57,16.5,61.5,30.5
+npm run data:routing-graph -- --skip-osm --traffic-bbox=57.45,18.75,62,29
 ```
+
+Graafifail hoiab ohuobjekte tihendatud ruumiliste paanidena. Planeerija loeb
+päringuala koos puhvriga, mis katab ka piiri taga asuva märgi või takistuse
+mõju. Varasemad tihendamata failid on samuti loetavad. Graafivaade kasutab
+ainult sõlmi ja servi.
 
 Samas failis on kompaktne sadamatugi: sadamaregistri punktid, sadama lähedased
 punased/rohelised külgmärgid ning lähedased avaldatud sügavusega ametlikud
@@ -185,13 +190,17 @@ türkiissiniselt ja soovitusliku graafi oranžilt.
 
 ## Otsing ja kordusvalideerimine
 
-Väikelaeva profiil (süvis kuni 3 m ja laius kuni 10 m) usaldab valitud
-avaldatud keskjoont ega kontrolli sellel alusrastri sügavust või
-vee-/maamaski. Staatilised vektorohud, eraldusalad ja liiklussuund kehtivad ka
-graafiserval. Muud lõigud jäävad tavakontrolli alla. Suurema aluse puhul
-peab keskjoone avaldatud sügavus, lubatud süvis ja laius alusele sobima.
-Liiklusrajad, pindobjektid, sihtjooned ja tuletatud sadamakanalid põhigraafi ei
+Avaldatud sügavuse, lubatud süvise ja laiuse kontroll kehtib igale alusele.
+Väikelaeva (süvis kuni 3 m ja laius kuni 10 m) valitud ja sobival keskjoonel
+võib alusrastri väärtuse asendada keskjoone andmetega. Erand piirdub tegeliku
+joonega, arvestades kuni 5,1 cm ümardusvaru. Vektorohud, rajatiste gabariidid
+ja liiklussuund kehtivad ka sellel lõigul. Liiklusrajad, pindobjektid, sihtjooned ja tuletatud sadamakanalid põhigraafi ei
 lähe.
+
+Server laeb iga plaani jaoks asjakohased navigatsioonihoiatused ja Soome
+navigatsioonimärkide rikked. Planeerimine toimub töötajalõimes, mis saab
+taaskasutada faili graafi ja sõlmede projektsiooni. Iga päring hindab servad
+uuesti jooksva aluse ning ohutusandmete järgi.
 
 Üks hübriidne A*-otsing liigub nii ohutu võre lahtrites kui valmisgraafi
 servadel. Graafi võib siseneda ja sealt väljuda igas sobivas sõlmes ning ühe
@@ -218,8 +227,9 @@ Kulukasvu piiril on lisaks suhtarvule väike absoluutne varu, mis silub
 võreotsingu „murdumis-jõnksud" kulupiiridel (nt TSS-i raja ees) ilma
 marsruuti sisuliselt ümber kujundamata. Pika
 sirglõigu `clear`/`caution`/`unknown` piirid tuletatakse lahtrite kaupa ja
-lisatakse ka GeoJSON-i joonele. Kaardi geomeetria ja navigeerimise
-kontrollpunktid kirjeldavad sama valideeritud joont.
+lisatakse ka GeoJSON-i joonele. Navigeerimisvaate kurss, kõrvalekalle ja järelejäänud distants järgivad
+kaardil olevat täielikku valideeritud joont. Ilmaanalüüs kasutab sellel joonel
+hõrendatud kontrollpunkte.
 
 Enne vastust kontrollitakse valmis joont 10 m sammuga vee-/maamaski ja
 sügavusrasteri vastu. Väikelaeva avaldatud vektoriosa kasutab keskjoone erandit;
@@ -275,11 +285,20 @@ AToN-rikete TTL jääb kaheks minutiks. Eesti navigatsioonihoiatuste TTL on üks
 tund; allika tõrke järel ei proovita kogu Eesti hoiatuseteenust uuesti enne
 tunni möödumist.
 
+Kui lõppkontroll avastab takistuse, sulgeb planeerija vastava lahtri.
+Sama päringu kordusotsing kasutab eelmise A* otsingu kulusid alampiirina
+ja otsib sihtpunktist tagasi. Iga serva läbipääsu, liiklussuunda ja hinda
+hinnatakse endiselt algse sõidusuuna järgi. Uus tee läbib sama lõppkontrolli.
+
 Kiirust mõõdetakse korratavalt `server/scripts/bench-routing.ts` abil:
-`capture` külmutab elusa snapshot'i `data/bench/` alla, `run` kordab
-planeerimist võrguta ja deterministlikult koos faasiaegadega ning
-`compare` on optimeerimiste regressioonivärav (geomeetria räsi peab
-klappima või kulu olema võrdne). `ROUTING_TIMINGS_LOG=1` logib samad
+`capture` salvestab sisendi koos valmisgraafiga kataloogi `server/data/bench/`.
+`run` kordab arvutust võrguta. Vana testandmestiku puhul lisab see kohaliku
+graafi ja väljastab selle koostamisaja. `compare` lubab muutunud geomeetriat,
+kui kaalutud otsingukulu väheneb ning riskilõikude pikkused, kriitilised
+hoiatused ja otspunktide nihked ei halvene. Võrdse kuluga tee sobib, kui
+ohuhinnang paraneb, kriitiline hoiatus kaob või ettevaatust nõudev või
+tundmatu lõik lüheneb. Muul juhul lubab võrdse kulu lipp
+`--allow-equal-cost`. `ROUTING_TIMINGS_LOG=1` logib samad
 faasiajad iga päris päringu kohta.
 
 Ristkülik on ainult serveri kõva ressursipiir. Selle sees rakendub lisaks

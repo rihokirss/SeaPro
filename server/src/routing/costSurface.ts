@@ -125,6 +125,14 @@ export interface RoutingCellDetails {
   readonly depthM: number | null;
 }
 
+const hardVectorReasons = new Set([
+  'hazard', 'restricted_area', 'separation_zone', 'structure_clearance', 'official_corridor_limit',
+]);
+
+export function isHardVectorBlock(cell: RoutingCell): boolean {
+  return cell.blocked && (cell.reasons?.some(reason => hardVectorReasons.has(reason)) ?? false);
+}
+
 export interface RoutingTransitionDetails {
   readonly costMultiplier: number;
   readonly risk: RouteRisk;
@@ -135,6 +143,8 @@ export interface RoutingTransitionDetails {
 export interface RoutingCostSurface extends RoutingGrid {
   readonly projection: RoutingGridProjection;
   readonly requiredDepthM: number;
+  publishedCostAt?(x: number, y: number): number;
+  officialDepthAt?(x: number, y: number): boolean;
   /** Avaldatud keskjoon on selle väikelaevaprofiili jaoks alusrastrist autoriteetsem. */
   readonly trustPublishedRoutes: boolean;
   toGrid(point: { lon: number; lat: number }): GridCoordinate;
@@ -173,6 +183,18 @@ export function isSmallCraftRoutingProfile(vessel: RoutingVesselProfile): boolea
     && vessel.beamM <= TRUSTED_ROUTE_MAX_BEAM_M;
 }
 
+export function corridorFitsVessel(
+  corridor: Pick<RoutingCorridor, 'depthM' | 'sweptDepthM' | 'maxDraughtM' | 'widthM' | 'harbourAccess'>,
+  vessel: RoutingVesselProfile,
+): boolean {
+  const required = vessel.draughtM + vessel.underKeelClearanceM;
+  const depth = corridor.sweptDepthM ?? corridor.depthM;
+  return (depth === undefined || depth >= required)
+    && (corridor.maxDraughtM === undefined
+      || corridor.maxDraughtM >= (corridor.harbourAccess ? vessel.draughtM : required))
+    && (corridor.widthM === undefined || corridor.widthM >= vessel.beamM);
+}
+
 /**
  * Muudab eri täpsuse ja usaldusastmega kihid üheks ruutmeetriliseks kulupinnaks.
  * Rakendamise järjekord on oluline: ametlik sobiv koridor võib üldistatud DTM-i
@@ -190,10 +212,16 @@ export function buildRoutingCostSurface(input: BuildRoutingCostSurfaceInput): Ro
   const reasonMasks = new Uint32Array(size);
   const sourceMasks = new Uint32Array(size);
   const depths = new Float32Array(size);
+  const authoritativeDepth = new Uint8Array(size);
   const mixedBaseCells = new Uint8Array(size);
   const trafficCells = new Map<number, RoutingCorridor[]>();
   const trafficCellMask = new Uint8Array(size);
-  const cardinalClearances = new Map<number, Array<{ position: Position; radiusM: number }>>();
+  // Index the complete clearance circle so even large marks on a bucket boundary
+  // are found when a segment only touches the neighbouring bucket.
+  const bucketSize = 16;
+  const bucketColumns = Math.ceil(projection.width / bucketSize);
+  const clearTransition: RoutingTransitionDetails = { costMultiplier: 1, risk: 'clear', reasons: [], sourceIds: [] };
+  const cardinalBuckets = new Map<number, Array<{ position: Position; radiusM: number }>>();
   const cardinalTransitionMask = new Uint8Array(size);
   depths.fill(Number.NaN);
   const sourceIds = collectSourceIds(input.vectors.sources);
@@ -380,6 +408,13 @@ export function buildRoutingCostSurface(input: BuildRoutingCostSurfaceInput): Ro
     minimumCostMultiplier: ROUTING_COST_MULTIPLIERS.preferred,
     projection,
     requiredDepthM,
+    publishedCostAt(x, y) {
+      const index = y * projection.width + x;
+      const nonRasterRisks = (CAUTION_REASON_MASK | UNKNOWN_REASON_MASK)
+        & ~(REASON_BITS.low_clearance | REASON_BITS.depth_unknown | REASON_BITS.water_mask_unknown);
+      return reasonMasks[index]! & nonRasterRisks ? Math.max(1, costs[index]!) : 1;
+    },
+    officialDepthAt: (x, y) => authoritativeDepth[y * projection.width + x] === 1,
     trustPublishedRoutes: isSmallCraftRoutingProfile(input.vessel),
     cellAt(x, y): RoutingCell {
       return cachedCellAt(cellIndex(projection, x, y));
@@ -389,6 +424,10 @@ export function buildRoutingCostSurface(input: BuildRoutingCostSurfaceInput): Ro
       const y = Math.max(0, Math.min(projection.height - 1, Math.round(to.y)));
       if (trafficCellMask[y * projection.width + x] === 0) return 1;
       return transitionDetails(from, to).costMultiplier;
+    },
+    traceCoordinate(point) {
+      const exact = exactTransitionPosition(point) ?? positionOverrides.get(point.y * projection.width + point.x);
+      return exact ? coordinateToGrid(projection, exact[0], exact[1]) : point;
     },
     transitionAllowed(from, to) {
       const exactFrom = exactTransitionPosition(from);
@@ -445,32 +484,24 @@ export function buildRoutingCostSurface(input: BuildRoutingCostSurfaceInput): Ro
     const constrainedArea = corridor.geometryRole === 'area' || areaGeometry;
     const hasPublishedWidth = corridor.widthM !== undefined && corridor.widthM > 0;
     const spatiallyBounded = constrainedArea || hasPublishedWidth;
-    const depthSuitable = publishedDepth === undefined || publishedDepth >= requiredDepthM;
-    const draughtSuitable = corridor.maxDraughtM === undefined
-      || (corridor.harbourAccess
-        ? input.vessel.draughtM <= corridor.maxDraughtM
-        : requiredDepthM <= corridor.maxDraughtM);
-    const widthSuitable = corridor.widthM === undefined || input.vessel.beamM <= corridor.widthM;
-    const trusted = trustedSmallCraftRoute(corridor);
-    const suitable = trusted || (depthSuitable && draughtSuitable && widthSuitable);
+    const suitable = corridorFitsVessel(corridor, input.vessel);
+    const trusted = suitable && trustedSmallCraftRoute(corridor);
     const authoritativeClearance = publishedDepth !== undefined || corridor.maxDraughtM !== undefined;
     const bufferM = areaGeometry ? 0 : (corridor.widthM ?? 0) / 2;
 
     rasterizeGeometry(projection, corridor.geometry, bufferM, (index, rasterPoint) => {
       if (!suitable) {
-        if (blocks[index] === 0) {
-          costs[index] = Math.max(costs[index]!, ROUTING_COST_MULTIPLIERS.lowClearance);
-          addReason(index, 'official_corridor_limit', corridor.source);
-        }
+        blocks[index] = blocks[index]! | BLOCK_RESTRICTION;
+        addReason(index, 'official_corridor_limit', corridor.source);
         return;
       }
 
       if (trusted) trustPublishedRouteCell(index);
 
-      const fullyInsidePublishedCorridor = corridor.harbourAccess || (areaGeometry
+      const fullyInsidePublishedCorridor = authoritativeClearance && (corridor.harbourAccess || (areaGeometry
         ? cellFullyWithinGeometry(projection, index, corridor.geometry, 0)
         : hasPublishedWidth
-          && cellFullyWithinGeometry(projection, index, corridor.geometry, corridor.widthM! / 2));
+          && cellFullyWithinGeometry(projection, index, corridor.geometry, corridor.widthM! / 2)));
       const cellX = index % projection.width;
       const cellY = Math.floor(index / projection.width);
       const centreInsidePublishedCorridor = corridor.harbourAccess || !spatiallyBounded
@@ -484,7 +515,7 @@ export function buildRoutingCostSurface(input: BuildRoutingCostSurfaceInput): Ro
       const harbourWaterCell = corridor.harbourAccess
         && routingWaterAt(input.water, representativePoint[0], representativePoint[1]) === true;
       const waterLandClearable = harbourWaterCell ? BLOCK_WATER_LAND : 0;
-      if (spatiallyBounded && fullyInsidePublishedCorridor && authoritativeClearance
+      if (spatiallyBounded && fullyInsidePublishedCorridor
         && (blocks[index]! & BLOCK_WATER_LAND & ~waterLandClearable) === 0) {
         // Ametlik sügavus/väylä lubatud süvis võib üldistatud rastermudeli
         // madaliku või land-väärtuse asendada. Sadamakoridoris võib see avada
@@ -493,6 +524,7 @@ export function buildRoutingCostSurface(input: BuildRoutingCostSurfaceInput): Ro
         blocks[index] = blocks[index]!
           & ~(BLOCK_DEPTH_LAND | BLOCK_SHALLOW | waterLandClearable);
         clearReason(index, 'known_shallow', 'depth_unknown', 'land', 'low_clearance');
+        authoritativeDepth[index] = 1;
         if (publishedDepth !== undefined) depths[index] = publishedDepth;
         else if (corridor.harbourAccess) depths[index] = Number.NaN;
       }
@@ -545,7 +577,8 @@ export function buildRoutingCostSurface(input: BuildRoutingCostSurfaceInput): Ro
   }
 
   function trustedSmallCraftRoute(corridor: RoutingCorridor): boolean {
-    return isSmallCraftRoutingProfile(input.vessel)
+    return corridorFitsVessel(corridor, input.vessel)
+      && isSmallCraftRoutingProfile(input.vessel)
       && corridor.geometryRole === 'centreline'
       && corridor.kind !== 'traffic_lane';
   }
@@ -639,23 +672,25 @@ export function buildRoutingCostSurface(input: BuildRoutingCostSurfaceInput): Ro
       const [hazardLon, hazardLat] = hazard.geometry.coordinates;
       const rawGrid = coordinateToGrid(projection, hazardLon, hazardLat);
       const grid = { x: Math.round(rawGrid.x), y: Math.round(rawGrid.y) };
-      if (grid.x >= 0 && grid.x < projection.width && grid.y >= 0 && grid.y < projection.height) {
-        const index = grid.y * projection.width + grid.x;
-        const entries = cardinalClearances.get(index) ?? [];
-        entries.push({
-          position: hazard.geometry.coordinates,
-          radiusM: Math.max(CARDINAL_HARD_CLEARANCE_M, (hazard.sizeM ?? 0) / 2),
-        });
-        cardinalClearances.set(index, entries);
-        // Tavalisel A*-sammul piisab ühest odavast maskikontrollist. ±2
-        // katab naaberserva senise ±1 otsingupuhvri mõlema otspunkti suhtes.
-        for (let dy = -2; dy <= 2; dy++) {
-          for (let dx = -2; dx <= 2; dx++) {
-            const x = grid.x + dx;
-            const y = grid.y + dy;
-            if (x >= 0 && x < projection.width && y >= 0 && y < projection.height) {
-              cardinalTransitionMask[y * projection.width + x] = 1;
-            }
+      const clearance = {
+        position: hazard.geometry.coordinates,
+        radiusM: Math.max(CARDINAL_HARD_CLEARANCE_M, (hazard.sizeM ?? 0) / 2),
+      };
+      const radius = Math.ceil(clearance.radiusM / projection.cellSizeM) + 2;
+      const left = Math.max(0, grid.x - radius);
+      const right = Math.min(projection.width - 1, grid.x + radius);
+      const top = Math.max(0, grid.y - radius);
+      const bottom = Math.min(projection.height - 1, grid.y + radius);
+      if (left <= right && top <= bottom) {
+        for (let y = top; y <= bottom; y++) {
+          cardinalTransitionMask.fill(1, y * projection.width + left, y * projection.width + right + 1);
+        }
+        for (let y = Math.floor(top / bucketSize); y <= Math.floor(bottom / bucketSize); y++) {
+          for (let x = Math.floor(left / bucketSize); x <= Math.floor(right / bucketSize); x++) {
+            const id = y * bucketColumns + x;
+            const bucket = cardinalBuckets.get(id) ?? [];
+            bucket.push(clearance);
+            cardinalBuckets.set(id, bucket);
           }
         }
       }
@@ -732,7 +767,7 @@ export function buildRoutingCostSurface(input: BuildRoutingCostSurfaceInput): Ro
   }
 
   function cardinalGridTransitionAllowed(from: GridCoordinate, to: GridCoordinate): boolean {
-    if (cardinalClearances.size === 0) return true;
+    if (cardinalBuckets.size === 0) return true;
     if (Math.abs(to.x - from.x) <= 1 && Math.abs(to.y - from.y) <= 1) {
       const fromIndex = Math.round(from.y) * projection.width + Math.round(from.x);
       const toIndex = Math.round(to.y) * projection.width + Math.round(to.x);
@@ -740,56 +775,27 @@ export function buildRoutingCostSurface(input: BuildRoutingCostSurfaceInput): Ro
         return true;
       }
     }
-    const minX = Math.max(0, Math.floor(Math.min(from.x, to.x)) - 1);
-    const maxX = Math.min(projection.width - 1, Math.ceil(Math.max(from.x, to.x)) + 1);
-    const minY = Math.max(0, Math.floor(Math.min(from.y, to.y)) - 1);
-    const maxY = Math.min(projection.height - 1, Math.ceil(Math.max(from.y, to.y)) + 1);
-    let fromPosition: Position | null = null;
-    let toPosition: Position | null = null;
+    return cardinalTransitionAllowed(gridPosition(from), gridPosition(to));
+  }
+
+  function cardinalTransitionAllowed(from: Position, to: Position): boolean {
+    if (cardinalBuckets.size === 0) return true;
+    const a = coordinateToGrid(projection, from[0], from[1]);
+    const b = coordinateToGrid(projection, to[0], to[1]);
+    const minX = Math.floor(Math.max(0, Math.min(a.x, b.x) - 1) / bucketSize);
+    const maxX = Math.floor(Math.min(projection.width - 1, Math.max(a.x, b.x) + 1) / bucketSize);
+    const minY = Math.floor(Math.max(0, Math.min(a.y, b.y) - 1) / bucketSize);
+    const maxY = Math.floor(Math.min(projection.height - 1, Math.max(a.y, b.y) + 1) / bucketSize);
     for (let y = minY; y <= maxY; y++) {
       for (let x = minX; x <= maxX; x++) {
-        const clearances = cardinalClearances.get(y * projection.width + x);
-        if (!clearances) continue;
-        fromPosition ??= gridPosition(from);
-        toPosition ??= gridPosition(to);
-        for (const clearance of clearances) {
-          if (distanceToSegmentM(
-            clearance.position,
-            fromPosition,
-            toPosition,
-            projection,
-          ) <= clearance.radiusM) return false;
+        const bucket = cardinalBuckets.get(y * bucketColumns + x);
+        if (!bucket) continue;
+        for (const mark of bucket) {
+          if (distanceToSegmentM(mark.position, from, to, projection) <= mark.radiusM) return false;
         }
       }
     }
     return true;
-  }
-
-  function cardinalTransitionAllowed(from: Position, to: Position): boolean {
-    if (cardinalClearances.size === 0) return true;
-    const fromGrid = coordinateToGrid(projection, from[0], from[1]);
-    const toGrid = coordinateToGrid(projection, to[0], to[1]);
-    return cardinalClearancesBetween(fromGrid, toGrid).every((clearance) =>
-      distanceToSegmentM(clearance.position, from, to, projection) > clearance.radiusM);
-  }
-
-  function cardinalClearancesBetween(
-    from: GridCoordinate,
-    to: GridCoordinate,
-  ): Array<{ position: Position; radiusM: number }> {
-    const result: Array<{ position: Position; radiusM: number }> = [];
-    const minX = Math.max(0, Math.floor(Math.min(from.x, to.x)) - 1);
-    const maxX = Math.min(projection.width - 1, Math.ceil(Math.max(from.x, to.x)) + 1);
-    const minY = Math.max(0, Math.floor(Math.min(from.y, to.y)) - 1);
-    const maxY = Math.min(projection.height - 1, Math.ceil(Math.max(from.y, to.y)) + 1);
-    for (let y = minY; y <= maxY; y++) {
-      for (let x = minX; x <= maxX; x++) {
-        for (const clearance of cardinalClearances.get(y * projection.width + x) ?? []) {
-          result.push(clearance);
-        }
-      }
-    }
-    return result;
   }
 
   function transitionDetails(
@@ -799,10 +805,8 @@ export function buildRoutingCostSurface(input: BuildRoutingCostSurfaceInput): Ro
   ): RoutingTransitionDetails {
     const x = Math.max(0, Math.min(projection.width - 1, Math.round(at.x)));
     const y = Math.max(0, Math.min(projection.height - 1, Math.round(at.y)));
-    const lanes = trafficCells.get(cellIndex(projection, x, y)) ?? [];
-    if (lanes.length === 0) {
-      return { costMultiplier: 1, risk: 'clear', reasons: [], sourceIds: [] };
-    }
+    const lanes = trafficCells.get(cellIndex(projection, x, y));
+    if (!lanes) return clearTransition;
     const fromPosition = positionAt(projection, from.x, from.y);
     const toPosition = positionAt(projection, to.x, to.y);
     const heading = movementBearing(fromPosition, toPosition, projection.metresPerLongitudeDegree);
@@ -974,16 +978,6 @@ function positionAt(projection: RoutingGridProjection, x: number, y: number): Po
   return [west + (x + 0.5) * projection.lonStep, north - (y + 0.5) * projection.latStep];
 }
 
-/** Keskpunkt ning nelja serva ja nelja nurga lähedased proovipunktid. */
-function cellSamplePositions(
-  projection: RoutingGridProjection,
-  x: number,
-  y: number,
-): Position[] {
-  return CELL_SAMPLE_OFFSETS.flatMap((dy) =>
-    CELL_SAMPLE_OFFSETS.map((dx) => positionAt(projection, x + dx, y + dy)));
-}
-
 function coordinateToGrid(
   projection: RoutingGridProjection,
   lon: number,
@@ -1025,6 +1019,7 @@ function rasterizeBbox(
   const maxX = Math.min(projection.width - 1, Math.ceil((bbox[3] - west) / projection.lonStep));
   const minY = Math.max(0, Math.floor((north - bbox[2]) / projection.latStep));
   const maxY = Math.min(projection.height - 1, Math.ceil((north - bbox[0]) / projection.latStep));
+  if (minX > maxX || minY > maxY) return;
   for (let y = minY; y <= maxY; y++) {
     if ((y & 7) === 0) checkpoint();
     for (let x = minX; x <= maxX; x++) {
@@ -1047,8 +1042,7 @@ function geometryContainsPoint(
   if (geometry.type === 'MultiPoint') {
     return geometry.coordinates.some((candidate) => distanceM(point, candidate, projection) <= effectiveBuffer);
   }
-  return geometryLines(geometry).some((line) => line.slice(1).some((to, index) =>
-    distanceToSegmentM(point, line[index]!, to, projection) <= effectiveBuffer));
+  return withinLineBuffer(geometry, point, projection, effectiveBuffer);
 }
 
 /**
@@ -1063,8 +1057,12 @@ function cellFullyWithinGeometry(
 ): boolean {
   const x = index % projection.width;
   const y = Math.floor(index / projection.width);
-  return cellSamplePositions(projection, x, y)
-    .every((point) => geometryContainsPointExact(geometry, point, bufferM, projection));
+  for (const dy of CELL_SAMPLE_OFFSETS) {
+    for (const dx of CELL_SAMPLE_OFFSETS) {
+      if (!geometryContainsPointExact(geometry, positionAt(projection, x + dx, y + dy), bufferM, projection)) return false;
+    }
+  }
+  return true;
 }
 
 function geometryContainsPointExact(
@@ -1080,8 +1078,16 @@ function geometryContainsPointExact(
   if (geometry.type === 'MultiPoint') {
     return geometry.coordinates.some((candidate) => distanceM(point, candidate, projection) <= bufferM);
   }
-  return geometryLines(geometry).some((line) => line.slice(1).some((to, index) =>
-    distanceToSegmentM(point, line[index]!, to, projection) <= bufferM));
+  return withinLineBuffer(geometry, point, projection, bufferM);
+}
+
+function withinLineBuffer(geometry: RoutingGeometry, point: Position, projection: RoutingGridProjection, bufferM: number): boolean {
+  for (const line of geometryLines(geometry)) {
+    for (let i = 1; i < line.length; i++) {
+      if (distanceToSegmentM(point, line[i - 1]!, line[i]!, projection) <= bufferM) return true;
+    }
+  }
+  return false;
 }
 
 function geometryLines(geometry: RoutingGeometry): Position[][] {

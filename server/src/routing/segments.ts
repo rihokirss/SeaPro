@@ -8,14 +8,8 @@ import type {
 } from './costSurface.js';
 import { validatePath } from './simplify.js';
 
-const EPSILON = 1e-10;
+import { traceCells } from './traceCells.js';
 const NOOP_CHECKPOINT = (): void => undefined;
-
-interface TracedCell {
-  point: GridPoint;
-  startT: number;
-  endT: number;
-}
 
 interface SegmentAccumulator {
   key: string;
@@ -103,7 +97,9 @@ export function describeRouteGeometry(
     checkpoint();
     const from = path[edgeIndex - 1]!;
     const to = path[edgeIndex]!;
-    const traced = traceCells(from, to);
+    const exactFrom = surface.traceCoordinate?.(from) ?? from;
+    const exactTo = surface.traceCoordinate?.(to) ?? to;
+    const traced = traceCells(exactFrom, exactTo);
     let current: SegmentAccumulator | null = null;
 
     const flush = (): void => {
@@ -122,7 +118,7 @@ export function describeRouteGeometry(
         details,
         entry.startT,
         entry.endT,
-        surface.transitionDetails?.(from, to, entry.point),
+        surface.transitionDetails?.(exactFrom, exactTo, entry.point),
       );
       if (current && current.key === next.key) {
         current.endT = entry.endT;
@@ -138,39 +134,6 @@ export function describeRouteGeometry(
   const finalPosition = pathPosition(surface, path.at(-1)!);
   if (!samePosition(coordinates.at(-1)!, finalPosition)) coordinates.push(finalPosition);
   return { coordinates, segments };
-}
-
-function traceCells(from: GridPoint, to: GridPoint): TracedCell[] {
-  const dx = to.x - from.x;
-  const dy = to.y - from.y;
-  if (dx === 0 && dy === 0) return [{ point: { ...from }, startT: 0, endT: 1 }];
-
-  const stepX = Math.sign(dx);
-  const stepY = Math.sign(dy);
-  const deltaX = dx === 0 ? Number.POSITIVE_INFINITY : 1 / Math.abs(dx);
-  const deltaY = dy === 0 ? Number.POSITIVE_INFINITY : 1 / Math.abs(dy);
-  let boundaryX = dx === 0 ? Number.POSITIVE_INFINITY : 0.5 / Math.abs(dx);
-  let boundaryY = dy === 0 ? Number.POSITIVE_INFINITY : 0.5 / Math.abs(dy);
-  let x = from.x;
-  let y = from.y;
-  let position = 0;
-  const cells: TracedCell[] = [];
-
-  while (position < 1 - EPSILON) {
-    const nextPosition = Math.min(1, boundaryX, boundaryY);
-    cells.push({ point: { x, y }, startT: position, endT: nextPosition });
-    if (nextPosition >= 1 - EPSILON) break;
-    if (Math.abs(boundaryX - nextPosition) <= EPSILON) {
-      x += stepX;
-      boundaryX += deltaX;
-    }
-    if (Math.abs(boundaryY - nextPosition) <= EPSILON) {
-      y += stepY;
-      boundaryY += deltaY;
-    }
-    position = nextPosition;
-  }
-  return cells;
 }
 
 function accumulator(

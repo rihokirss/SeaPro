@@ -94,16 +94,18 @@ if (trafficSnapshot) {
   for (const corridor of traffic.corridors) corridors.set(corridor.id, corridor);
   for (const restriction of traffic.restrictions) restrictions.set(restriction.id, restriction);
   const entries = sourceParts.get('openstreetmap-overpass') ?? [];
+  const complete = trafficSnapshot.tilesLoaded === trafficSnapshot.tilesRequested;
+  if (!complete) failures.push(`OSM-i liiklusskeemil laaditi ${trafficSnapshot.tilesLoaded}/${trafficSnapshot.tilesRequested} paani`);
   entries.push({
     id: 'openstreetmap-overpass',
     source: 'openstreetmap-overpass',
-    status: trafficSnapshot.stale ? 'stale' : 'ok',
+    status: !complete ? 'partial' : trafficSnapshot.stale ? 'stale' : 'ok',
     stale: trafficSnapshot.stale,
     fetchedAt: trafficSnapshot.fetchedAt,
     ageSeconds: trafficSnapshot.ageSeconds,
-    coverage: 'complete',
-    tilesRequested: 1,
-    tilesLoaded: 1,
+    coverage: complete ? 'complete' : 'partial',
+    tilesRequested: trafficSnapshot.tilesRequested,
+    tilesLoaded: trafficSnapshot.tilesLoaded,
     attribution: '© OpenStreetMap contributors / OpenSeaMap seamarks',
     attributionUrl: 'https://www.openstreetmap.org/copyright',
   });

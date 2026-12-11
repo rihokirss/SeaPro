@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Route } from '@seapro/shared';
-import { initialNavigationWaypointIndex, navigationWaypointReached } from './routeNavigation';
+import { initialNavigationWaypointIndex, navigationPath, navigationWaypointReached } from './routeNavigation';
 
 function routeWithPlan(): Route {
   const now = '2026-08-08T12:00:00Z';
@@ -50,6 +50,16 @@ function routeWithPlan(): Route {
 }
 
 describe('automatic route navigation entry', () => {
+  it('steers through a validated bend omitted from weather waypoints', () => {
+    const route = routeWithPlan();
+    route.plan!.geometry.coordinates.splice(1, 0, [24.4, 59.6]);
+    expect(navigationPath(route).map(({ lon, lat }) => [lon, lat])).toEqual(route.plan!.geometry.coordinates);
+  });
+
+  it('keeps steering to a geometry bend when still 25 metres before it', () => {
+    expect(navigationWaypointReached(2, { lat: 59, lon: 24 }, { lat: 59.00023, lon: 24 }, 0.8, { lat: 59.00023, lon: 24.002 })).toBe(false);
+  });
+
   it('targets snapped waypoint zero when GPS is farther than 50 metres', () => {
     expect(initialNavigationWaypointIndex(routeWithPlan(), { lat: 59, lon: 24 })).toBe(0);
   });

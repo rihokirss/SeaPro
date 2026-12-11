@@ -745,7 +745,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
         error: 'bbox peab olema "lõuna,lääs,põhi,ida" ja katma kuni 20° ala',
       });
     }
-    const graph = await loadPreparedRoutingGraph();
+    const graph = await loadPreparedRoutingGraph(undefined, 'topology');
     if (!graph) return reply.code(503).send({ error: 'routing_graph_unavailable' });
     const bbox = parts as BBox;
     reply.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');

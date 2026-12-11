@@ -66,7 +66,7 @@ export interface GridNeighbour {
 }
 
 // A fixed order plus stable heap tie-breaking makes equal-cost paths reproducible.
-const DIRECTIONS = [
+export const GRID_DIRECTIONS = [
   [1, 0], [0, -1], [-1, 0], [0, 1],
   [1, -1], [-1, -1], [-1, 1], [1, 1],
 ] as const;
@@ -81,7 +81,7 @@ export function traversableNeighbours(
   allowed?: CellPredicate,
 ): GridNeighbour[] {
   const result: GridNeighbour[] = [];
-  for (const [dx, dy] of DIRECTIONS) {
+  for (const [dx, dy] of GRID_DIRECTIONS) {
     const next = { x: point.x + dx, y: point.y + dy };
     if (!isTraversable(grid, next, allowed)) continue;
     if (grid.transitionAllowed?.(point, next) === false) continue;

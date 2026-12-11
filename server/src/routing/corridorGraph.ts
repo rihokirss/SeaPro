@@ -1,16 +1,18 @@
-import type { GridPoint } from './engineTypes.js';
-import { isInsideGrid, isTraversable, pointFromId, pointId, traversableNeighbours } from './grid.js';
+import { traceCells } from './traceCells.js';
+import type { GridPoint, RoutingGrid, RoutingCell } from './engineTypes.js';
+import { GRID_DIRECTIONS, isInsideGrid, isTraversable, pointFromId, pointId } from './grid.js';
 import {
+  corridorFitsVessel,
+  isHardVectorBlock,
   isSmallCraftRoutingProfile,
   type RoutingCostSurface,
   type RoutingVesselProfile,
 } from './costSurface.js';
+import { hasLineOfSight } from './simplify.js';
 import { MinHeap } from './minHeap.js';
 import {
-  distanceM,
   type PreparedPathLine,
   type PreparedRoutingGraph,
-  type PreparedRoutingGraphEdge,
 } from './preparedGraph.js';
 import {
   appendPositionedPoint,
@@ -27,13 +29,6 @@ const DEFAULT_MAX_EXPANDED_NODES = 1_000_000;
 const DEFAULT_TIMEOUT_MS = 20_000;
 const YIELD_EVERY = 8_192;
 const EPSILON = 1e-12;
-const HARD_VECTOR_REASONS = new Set([
-  'hazard',
-  'restricted_area',
-  'separation_zone',
-  'structure_clearance',
-]);
-
 interface QueueItem {
   id: number;
   g: number;
@@ -53,6 +48,7 @@ interface GraphEdge {
 }
 
 interface CorridorGraph {
+  coordinates: Map<number, GridPoint>;
   edges: Map<number, GraphEdge[]>;
   positions: Map<number, Position>;
   points: Map<number, GridPoint>;
@@ -62,6 +58,8 @@ interface Portals {
   graphByCell: Map<number, number[]>;
   cellsByGraph: Map<number, GridPoint[]>;
 }
+
+export type StartDistanceBound = (state: number, point: GridPoint) => number;
 
 export interface CorridorBackboneRoute {
   path: PositionedGridPoint[];
@@ -73,6 +71,8 @@ export interface CorridorBackboneRoute {
 }
 
 export interface CorridorBackboneAttempt {
+  startDistanceBound?: StartDistanceBound;
+  failure?: 'timeout' | 'node_limit' | 'aborted' | 'no_route';
   route: CorridorBackboneRoute | null;
   expandedNodes: number;
   graphNodes: number;
@@ -81,6 +81,8 @@ export interface CorridorBackboneAttempt {
 }
 
 export interface CorridorBackboneOptions {
+  /** From this leg before fine validation added blocked cells. */
+  startDistanceBound?: StartDistanceBound;
   surface: RoutingCostSurface;
   graph: PreparedRoutingGraph;
   vessel: RoutingVesselProfile;
@@ -101,16 +103,18 @@ export interface CorridorBackboneOptions {
 export async function findCorridorBackboneRoute(
   options: CorridorBackboneOptions,
 ): Promise<CorridorBackboneAttempt> {
+  const startedAt = performance.now();
   const checkpoint = options.checkpoint ?? (() => undefined);
   checkpoint();
-  const graph = projectPreparedGraph(options.surface, options.graph, options.vessel, checkpoint);
+  const passageGrid = publishedPassageGrid(options.surface, options.vessel);
+  const graph = projectPreparedGraph(options.surface, options.graph, options.vessel, passageGrid, checkpoint);
   const graphNodes = graph.edges.size;
   if (graphNodes < 2 || !isTraversable(options.surface, options.start)
     || !isTraversable(options.surface, options.end)) {
     return emptyAttempt(graphNodes);
   }
 
-  const portals = buildPortals(options.surface, graph, options.vessel);
+  const portals = buildPortals(options.surface, graph, passageGrid);
   const startCandidates = portals.graphByCell.get(pointId(options.surface, options.start))?.length ?? 0;
   const endCandidates = portals.graphByCell.get(pointId(options.surface, options.end))?.length ?? 0;
   const gridSize = options.surface.width * options.surface.height;
@@ -121,13 +125,29 @@ export async function findCorridorBackboneRoute(
   parents.fill(-1);
   const closed = new Uint8Array(stateCount);
   const open = new MinHeap<QueueItem>(compareQueueItems);
-  const startId = pointId(options.surface, options.start);
-  const goalId = pointId(options.surface, options.end);
+  const surface = options.surface;
+  const { width, height } = surface;
+  // Zero means unread. Materialise each cell once per search, including any
+  // extra blocks installed by fine validation on this particular surface.
+  const gridCosts = new Float64Array(gridSize);
+  const gridCost = (id: number, x: number, y: number): number => {
+    if (gridCosts[id] === 0) {
+      const cell = surface.cellAt(x, y);
+      gridCosts[id] = cell.blocked ? -1 : cell.costMultiplier;
+    }
+    return gridCosts[id]!;
+  };
+  const reverse = options.startDistanceBound !== undefined;
+  const origin = reverse ? options.end : options.start;
+  const target = reverse ? options.start : options.end;
+  const startId = pointId(surface, origin);
+  const goalId = pointId(surface, target);
+  const adjacency = reverse ? incomingEdges(graph.edges) : graph.edges;
+  const entryPenalty = Math.max(1, GRAPH_ENTRY_PENALTY_M / surface.projection.cellSizeM);
   const minimumMultiplier = Math.min(
-    options.surface.minimumCostMultiplier ?? EDGE_MULTIPLIER,
+    options.surface.minimumCostMultiplier ?? 0,
     EDGE_MULTIPLIER,
   );
-  const startedAt = performance.now();
   const timeoutMs = Math.max(0, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const maxExpandedNodes = Math.max(1, Math.floor(
     options.maxExpandedNodes ?? DEFAULT_MAX_EXPANDED_NODES,
@@ -137,7 +157,10 @@ export async function findCorridorBackboneRoute(
   let expandedNodes = 0;
   let sequence = 0;
   scores[startId] = 0;
-  const startH = heuristic(options.start, options.end, minimumMultiplier);
+  const estimate = (id: number, point: GridPoint) => Math.max(
+    heuristic(point, target, minimumMultiplier), options.startDistanceBound?.(id, point) ?? 0,
+  );
+  const startH = estimate(startId, origin);
   open.push({ id: startId, g: 0, h: startH, f: startH, sequence: sequence++ });
 
   const push = (fromId: number, toId: number, edgeCost: number): void => {
@@ -148,14 +171,14 @@ export async function findCorridorBackboneRoute(
     parents[toId] = fromId;
     closed[toId] = 0;
     const point = statePoint(options.surface, graph, gridSize, toId);
-    const h = heuristic(point, options.end, minimumMultiplier);
+    const h = estimate(toId, point);
     open.push({ id: toId, g: tentative, h, f: tentative + h, sequence: sequence++ });
   };
 
   while (open.size > 0) {
-    if (options.signal?.aborted || performance.now() - startedAt >= timeoutMs
-      || expandedNodes >= maxExpandedNodes) {
-      return { route: null, expandedNodes, graphNodes, startCandidates, endCandidates };
+    if (options.signal?.aborted || performance.now() - startedAt >= timeoutMs) {
+      const failure = options.signal?.aborted ? 'aborted' : 'timeout';
+      return { route: null, failure, expandedNodes, graphNodes, startCandidates, endCandidates };
     }
     const current = open.pop()!;
     if (closed[current.id] || Math.abs(scores[current.id]! - current.g) > EPSILON) continue;
@@ -168,36 +191,55 @@ export async function findCorridorBackboneRoute(
         goalId,
         current.g,
         expandedNodes,
+        reverse,
       );
-      return { route, expandedNodes, graphNodes, startCandidates, endCandidates };
+      // At goal removal A* has settled every state with g* + h < goalCost.
+      // min(g, goalCost - h) is therefore a lower bound from the start, even
+      // for undiscovered states. Adding blocks preserves that lower bound.
+      const startDistanceBound = options.startDistanceBound ?? boundFromSearch(scores, current.g, target, minimumMultiplier);
+      return { route, expandedNodes, graphNodes, startCandidates, endCandidates, startDistanceBound };
+    }
+    if (expandedNodes >= maxExpandedNodes) {
+      return { route: null, failure: 'node_limit', expandedNodes, graphNodes, startCandidates, endCandidates };
     }
     closed[current.id] = 1;
     expandedNodes++;
 
     if (current.id < gridSize) {
       const point = pointFromId(options.surface, current.id);
-      const currentCell = options.surface.cellAt(point.x, point.y);
-      for (const neighbour of traversableNeighbours(options.surface, point)) {
-        const nextCell = options.surface.cellAt(neighbour.point.x, neighbour.point.y);
-        const transition = options.surface.transitionCostMultiplier?.(point, neighbour.point) ?? 1;
-        push(
-          current.id,
-          pointId(options.surface, neighbour.point),
-          neighbour.distance * (currentCell.costMultiplier + nextCell.costMultiplier) / 2 * transition,
-        );
+      const currentCost = gridCost(current.id, point.x, point.y);
+      for (const [dx, dy] of GRID_DIRECTIONS) {
+        const x = point.x + dx;
+        const y = point.y + dy;
+        if (x < 0 || y < 0 || x >= width || y >= height) continue;
+        const id = y * width + x;
+        if (closed[id]) continue;
+        const cost = gridCost(id, x, y);
+        if (cost < 0) continue;
+        const diagonal = dx !== 0 && dy !== 0;
+        const next = { x, y };
+        const distance = diagonal ? Math.SQRT2 : 1;
+        const from = reverse ? next : point;
+        const to = reverse ? point : next;
+        const edgeCost = distance * (currentCost + cost) / 2 * (surface.transitionCostMultiplier?.(from, to) ?? 1);
+        if (current.g + edgeCost + EPSILON >= scores[id]!) continue;
+        if (surface.transitionAllowed?.(from, to) === false) continue;
+        if (diagonal && (gridCost(current.id + dx, x, point.y) < 0 || gridCost(id - dx, point.x, y) < 0)
+          && surface.diagonalCornerTransitionAllowed?.(from, to) !== true) continue;
+        push(current.id, id, edgeCost);
       }
       for (const graphId of portals.graphByCell.get(current.id) ?? []) {
         const graphPoint = graph.points.get(graphId)!;
         push(
           current.id,
           gridSize + graphId,
-          portalCost(options.surface, point, graphPoint, graph.positions.get(graphId))
-            + Math.max(1, GRAPH_ENTRY_PENALTY_M / options.surface.projection.cellSizeM),
+          portalCost(options.surface, point, graphPoint, graph.coordinates.get(graphId)!, !reverse)
+            + (reverse ? 0 : entryPenalty),
         );
       }
     } else {
       const graphId = current.id - gridSize;
-      for (const edge of graph.edges.get(graphId) ?? []) {
+      for (const edge of adjacency.get(graphId) ?? []) {
         push(
           current.id,
           gridSize + edge.to,
@@ -209,7 +251,8 @@ export async function findCorridorBackboneRoute(
         push(
           current.id,
           pointId(options.surface, cell),
-          portalCost(options.surface, cell, graphPoint, graph.positions.get(graphId)),
+          portalCost(options.surface, cell, graphPoint, graph.coordinates.get(graphId)!, reverse)
+            + (reverse ? entryPenalty : 0),
         );
       }
     }
@@ -219,7 +262,23 @@ export async function findCorridorBackboneRoute(
       await yieldControl();
     }
   }
-  return { route: null, expandedNodes, graphNodes, startCandidates, endCandidates };
+  return { route: null, failure: 'no_route', expandedNodes, graphNodes, startCandidates, endCandidates };
+}
+
+function boundFromSearch(scores: Float64Array, goalCost: number, target: GridPoint, multiplier: number): StartDistanceBound {
+  return (id, point) => Math.min(scores[id]!, goalCost - heuristic(point, target, multiplier));
+}
+
+function incomingEdges(outgoing: CorridorGraph['edges']): CorridorGraph['edges'] {
+  const incoming: CorridorGraph['edges'] = new Map();
+  for (const [from, edges] of outgoing) {
+    for (const edge of edges) {
+      const bucket = incoming.get(edge.to) ?? [];
+      bucket.push({ ...edge, to: from });
+      incoming.set(edge.to, bucket);
+    }
+  }
+  return incoming;
 }
 
 function emptyAttempt(graphNodes: number): CorridorBackboneAttempt {
@@ -233,7 +292,7 @@ function compareQueueItems(left: QueueItem, right: QueueItem): number {
 function heuristic(from: GridPoint, to: GridPoint, multiplier: number): number {
   const dx = Math.abs(to.x - from.x);
   const dy = Math.abs(to.y - from.y);
-  return (Math.max(dx, dy) + (Math.SQRT2 - 1) * Math.min(dx, dy)) * multiplier;
+  return Math.hypot(dx, dy) * multiplier;
 }
 
 function statePoint(
@@ -242,17 +301,16 @@ function statePoint(
   gridSize: number,
   id: number,
 ): GridPoint {
-  return id < gridSize ? pointFromId(surface, id) : graph.points.get(id - gridSize)!;
+  return id < gridSize ? pointFromId(surface, id) : graph.coordinates.get(id - gridSize)!;
 }
 
 function buildPortals(
   surface: RoutingCostSurface,
   graph: CorridorGraph,
-  vessel: RoutingVesselProfile,
+  passageGrid: RoutingGrid,
 ): Portals {
   const graphByCell = new Map<number, number[]>();
   const cellsByGraph = new Map<number, GridPoint[]>();
-  const smallCraft = isSmallCraftRoutingProfile(vessel);
   for (const [graphId, graphPoint] of graph.points) {
     const cells: GridPoint[] = [];
     for (let dy = -1; dy <= 1; dy++) {
@@ -264,7 +322,7 @@ function buildPortals(
           graphPoint,
           cell,
           graph.positions.get(graphId),
-          smallCraft,
+          passageGrid,
         )) continue;
         cells.push(cell);
         const cellId = pointId(surface, cell);
@@ -283,105 +341,80 @@ function portalAllowed(
   graphPoint: GridPoint,
   cell: GridPoint,
   graphPosition: Position | undefined,
-  smallCraft: boolean,
+  passageGrid: RoutingGrid,
 ): boolean {
-  if (!smallCraft && !isTraversable(surface, graphPoint)) return false;
-  const graphDetails = surface.detailsAt(graphPoint.x, graphPoint.y);
-  if (graphDetails.blocked && graphDetails.reasons.some((reason) => HARD_VECTOR_REASONS.has(reason))) {
-    return false;
-  }
-  if (graphPosition
-    && surface.positionTransitionAllowed?.(surface.toPosition(cell), graphPosition) === false) {
-    return false;
-  }
-  if (graphPoint.x !== cell.x && graphPoint.y !== cell.y) {
-    const sideA = { x: graphPoint.x, y: cell.y };
-    const sideB = { x: cell.x, y: graphPoint.y };
-    if ((!smallCraft || isTraversable(surface, graphPoint))
-      && (!isTraversable(surface, sideA) || !isTraversable(surface, sideB))) return false;
-  }
-  return true;
+  const end = { ...graphPoint, position: graphPosition };
+  return hasLineOfSight(passageGrid, cell, end)
+    && (!graphPosition || surface.positionTransitionAllowed?.(surface.toPosition(cell), graphPosition) !== false);
 }
 
 function portalCost(
   surface: RoutingCostSurface,
   gridPoint: GridPoint,
   graphPoint: GridPoint,
-  graphPosition?: Position,
+  coordinate: GridPoint,
+  entering: boolean,
 ): number {
-  const distance = graphPosition
-    ? distanceM(surface.toPosition(gridPoint), graphPosition) / surface.projection.cellSizeM
-    : Math.hypot(graphPoint.x - gridPoint.x, graphPoint.y - gridPoint.y);
+  const distance = Math.hypot(coordinate.x - gridPoint.x, coordinate.y - gridPoint.y);
   if (distance <= EPSILON) return 0;
   const gridCell = surface.cellAt(gridPoint.x, gridPoint.y);
   const graphCell = surface.cellAt(graphPoint.x, graphPoint.y);
   const graphCost = graphCell.blocked ? 1 : graphCell.costMultiplier;
-  const transition = surface.transitionCostMultiplier?.(gridPoint, graphPoint) ?? 1;
-  return distance * (gridCell.costMultiplier + graphCost) / 2 * transition;
+  const transition = entering ? surface.transitionCostMultiplier?.(gridPoint, graphPoint)
+    : surface.transitionCostMultiplier?.(graphPoint, gridPoint);
+  return distance * (gridCell.costMultiplier + graphCost) / 2 * (transition ?? 1);
 }
 
 function projectPreparedGraph(
   surface: RoutingCostSurface,
   prepared: PreparedRoutingGraph,
   vessel: RoutingVesselProfile,
+  passageGrid: RoutingGrid,
   checkpoint: () => void,
 ): CorridorGraph {
-  const smallCraft = isSmallCraftRoutingProfile(vessel);
-  if (smallCraft) {
-    const cached = smallCraftProjections.get(prepared);
-    if (cached && sameProjection(cached.projection, surface.projection)) return cached.graph;
+  let cached = projections.get(prepared);
+  if (!cached || !sameProjection(cached.projection, surface.projection)) {
+    const coordinates = new Map<number, GridPoint>();
+    for (const node of prepared.nodes) {
+      if ((node.id & 1023) === 0) checkpoint();
+      const p = surface.toGrid({ lon: node.position[0], lat: node.position[1] });
+      if (isInsideGrid(surface, { x: Math.round(p.x), y: Math.round(p.y) })) {
+        coordinates.set(node.id, p);
+      }
+    }
+    cached = { projection: surface.projection, coordinates };
+    projections.set(prepared, cached);
   }
+  const coordinates = cached.coordinates;
   const positions = new Map<number, Position>();
   const points = new Map<number, GridPoint>();
   const edgeMaps = new Map<number, Map<number, GraphEdge>>();
-  const projected = new Map<number, GridPoint | null>();
-  const pointFor = (id: number): GridPoint | null => {
-    if (projected.has(id)) return projected.get(id)!;
-    const node = prepared.nodes[id];
-    if (!node) return null;
-    const raw = surface.toGrid({ lon: node.position[0], lat: node.position[1] });
-    const point = { x: Math.round(raw.x), y: Math.round(raw.y) };
-    const value = isInsideGrid(surface, point) ? point : null;
-    projected.set(id, value);
-    return value;
-  };
 
   for (const [edgeIndex, edge] of prepared.edges.entries()) {
     if ((edgeIndex & 255) === 0) checkpoint();
-    if (!preparedEdgeIsUsable(edge, vessel)) continue;
-    const fromPoint = pointFor(edge.from);
-    const toPoint = pointFor(edge.to);
+    const from = coordinates.get(edge.from);
+    const to = coordinates.get(edge.to);
+    if (!from || !to || !corridorFitsVessel(edge, vessel)) continue;
+    const fromPoint = { x: Math.round(from.x), y: Math.round(from.y) };
+    const toPoint = { x: Math.round(to.x), y: Math.round(to.y) };
     const fromNode = prepared.nodes[edge.from];
     const toNode = prepared.nodes[edge.to];
-    if (!fromPoint || !toPoint || !fromNode || !toNode) continue;
-    if (!publishedEdgeAllowed(
-      surface,
-      fromPoint,
-      toPoint,
-      fromNode.position,
-      toNode.position,
-      smallCraft,
-    )) continue;
+    if (!fromNode || !toNode) continue;
+    const crossed = traceCells(from, to);
+    if (crossed.some(({ point }) => passageGrid.cellAt(point.x, point.y).blocked)) continue;
+    if (!hasLineOfSight(passageGrid, { ...fromPoint, position: fromNode.position } as PositionedGridPoint,
+      { ...toPoint, position: toNode.position } as PositionedGridPoint)) continue;
     positions.set(edge.from, fromNode.position);
     positions.set(edge.to, toNode.position);
     points.set(edge.from, fromPoint);
     points.set(edge.to, toPoint);
-    const projectedDistance = Math.hypot(
-      toPoint.x - fromPoint.x,
-      toPoint.y - fromPoint.y,
-    );
-    const geographicDistance = distanceM(fromNode.position, toNode.position)
-      / surface.projection.cellSizeM;
-    // Testvõred kasutavad teadlikult koordinaate otse x/y-na. Päris
-    // geograafilisel projektsioonil säilitame alati täpse meetripikkuse;
-    // sünteetilise võre tuvastab ebarealistlikult suur geo-/võresuhte erinevus.
-    const distance = projectedDistance > EPSILON && geographicDistance > projectedDistance * 4
-      ? projectedDistance
-      : geographicDistance;
+    // Grid, portals and graph use one Euclidean metric. A straight-line
+    // distance times the least multiplier is then a lower bound in every state.
+    const distance = Math.hypot(to.x - from.x, to.y - from.y);
     addDirectedEdge(edgeMaps, edge.from, edge.to, {
       to: edge.to,
       distance,
-      traversalMultiplier: publishedEdgeTrafficMultiplier(surface, fromPoint, toPoint),
+      traversalMultiplier: publishedEdgeMultiplier(surface, from, to, crossed),
       fromPosition: fromNode.position,
       toPosition: toNode.position,
       kind: edge.official ? 'official' : 'recommended',
@@ -390,7 +423,7 @@ function projectPreparedGraph(
     addDirectedEdge(edgeMaps, edge.to, edge.from, {
       to: edge.from,
       distance,
-      traversalMultiplier: publishedEdgeTrafficMultiplier(surface, toPoint, fromPoint),
+      traversalMultiplier: publishedEdgeMultiplier(surface, to, from, crossed),
       fromPosition: toNode.position,
       toPosition: fromNode.position,
       kind: edge.official ? 'official' : 'recommended',
@@ -398,14 +431,12 @@ function projectPreparedGraph(
     });
   }
   const edges = new Map([...edgeMaps].map(([id, values]) => [id, [...values.values()]]));
-  const graph = { edges, positions, points };
-  if (smallCraft) smallCraftProjections.set(prepared, { projection: surface.projection, graph });
-  return graph;
+  return { edges, positions, points, coordinates };
 }
 
-const smallCraftProjections = new WeakMap<
+const projections = new WeakMap<
   PreparedRoutingGraph,
-  { projection: RoutingCostSurface['projection']; graph: CorridorGraph }
+  { projection: RoutingCostSurface['projection']; coordinates: Map<number, GridPoint> }
 >();
 
 function sameProjection(
@@ -430,67 +461,35 @@ function addDirectedEdge(
   if (from === to || edge.distance <= 0) return;
   const outgoing = edges.get(from) ?? new Map<number, GraphEdge>();
   const existing = outgoing.get(to);
-  if (!existing || edge.distance < existing.distance) outgoing.set(to, edge);
+  if (!existing || edge.distance * edge.traversalMultiplier < existing.distance * existing.traversalMultiplier) outgoing.set(to, edge);
   edges.set(from, outgoing);
 }
 
-function preparedEdgeIsUsable(
-  edge: PreparedRoutingGraphEdge,
-  vessel: RoutingVesselProfile,
-): boolean {
-  if (isSmallCraftRoutingProfile(vessel)) return true;
-  const requiredDepthM = vessel.draughtM + vessel.underKeelClearanceM;
-  if (edge.depthM !== undefined && edge.depthM < requiredDepthM) return false;
-  if (edge.maxDraughtM !== undefined && edge.maxDraughtM < requiredDepthM) return false;
-  if (edge.widthM !== undefined && edge.widthM < vessel.beamM) return false;
-  return true;
+function publishedPassageGrid(surface: RoutingCostSurface, vessel: RoutingVesselProfile): RoutingGrid {
+  if (!isSmallCraftRoutingProfile(vessel)) return surface;
+  const open: RoutingCell = { blocked: false, costMultiplier: 1, risk: 'clear' };
+  return {
+    ...surface,
+    cellAt(x, y) {
+      const cell = surface.cellAt(x, y);
+      return cell.blocked && !isHardVectorBlock(cell) ? open : cell;
+    },
+  };
 }
 
-function publishedEdgeAllowed(
+function publishedEdgeMultiplier(
   surface: RoutingCostSurface,
   from: GridPoint,
   to: GridPoint,
-  fromPosition: Position,
-  toPosition: Position,
-  smallCraft: boolean,
-): boolean {
-  if (surface.positionTransitionAllowed?.(fromPosition, toPosition) === false) return false;
-  for (const point of traceGridLine(from, to)) {
-    const details = surface.detailsAt(point.x, point.y);
-    if (!details.blocked) continue;
-    if (!smallCraft || details.reasons.some((reason) => HARD_VECTOR_REASONS.has(reason))) return false;
-  }
-  return true;
-}
-
-function publishedEdgeTrafficMultiplier(
-  surface: RoutingCostSurface,
-  from: GridPoint,
-  to: GridPoint,
+  cells: ReturnType<typeof traceCells>,
 ): number {
-  let multiplier = 1;
-  for (const point of traceGridLine(from, to)) {
-    multiplier = Math.max(
-      multiplier,
-      surface.transitionDetails?.(from, to, point).costMultiplier ?? 1,
-    );
+  let cost = 0;
+  for (const { point, startT, endT } of cells) {
+    const direction = surface.transitionDetails?.(from, to, point).costMultiplier ?? 1;
+    const local = surface.publishedCostAt?.(point.x, point.y) ?? 1;
+    cost += (endT - startT) * local * direction;
   }
-  return multiplier;
-}
-
-function traceGridLine(from: GridPoint, to: GridPoint): GridPoint[] {
-  const steps = Math.max(Math.abs(to.x - from.x), Math.abs(to.y - from.y));
-  const result: GridPoint[] = [];
-  for (let step = 0; step <= steps; step++) {
-    const ratio = steps === 0 ? 0 : step / steps;
-    const point = {
-      x: Math.round(from.x + (to.x - from.x) * ratio),
-      y: Math.round(from.y + (to.y - from.y) * ratio),
-    };
-    const last = result.at(-1);
-    if (!last || last.x !== point.x || last.y !== point.y) result.push(point);
-  }
-  return result;
+  return Math.max(1, cost);
 }
 
 function reconstructHybridRoute(
@@ -501,6 +500,7 @@ function reconstructHybridRoute(
   goalId: number,
   totalCost: number,
   expandedNodes: number,
+  reverse: boolean,
 ): CorridorBackboneRoute {
   const states: number[] = [];
   let id = goalId;
@@ -509,7 +509,7 @@ function reconstructHybridRoute(
     if (parents[id] === -1) break;
     id = parents[id]!;
   }
-  states.reverse();
+  if (!reverse) states.reverse();
   const path: PositionedGridPoint[] = [];
   for (const state of states) {
     if (state < gridSize) appendPositionedPoint(path, pointFromId(surface, state));

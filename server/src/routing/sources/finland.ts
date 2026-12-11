@@ -129,34 +129,51 @@ export async function loadFinnishRoutingData(
   // Kiiresti muutuvad rikked ei kuulu laia staatilisse baaskihti. Need jäävad
   // väikese TTL-iga senisele adaptiivsele päringule. Rühmad lahendatakse
   // sõltumatult, et ühe rühma tõrge ei kustutaks teise edukaid objekte.
-  const faultTiles = adaptiveBboxTiles(clipped, 1, 16);
-  const [collections, faultSettled] = await Promise.all([
+  const [collections, faults] = await Promise.all([
     loadStaticCollections(clipped, departureTime),
-    settleMapLimit(faultTiles, 2, loadFaultTile),
-  ]);
-  const faultLoaded = faultSettled.flatMap((result): LoadedTile<FinnishFaultCollections>[] =>
-    result.status === 'fulfilled' ? [result.value] : []);
-  const warnings = faultLoaded.flatMap((tile) => [
-    ...parseFaults(tile.value.faultsCommercial, tile.stamp),
-    ...parseFaults(tile.value.faultsShallow, tile.stamp),
+    loadFaults(clipped),
   ]);
 
   return {
     hazards: collections.hazards,
     corridors: collections.corridors,
     restrictions: collections.restrictions,
-    warnings: withinBbox(dedupeById(warnings), clipped),
+    warnings: faults.warnings,
     source: sourceMeta({
       source: SOURCE,
       attribution: ATTRIBUTION,
       attributionUrl: ATTRIBUTION_URL,
-      requested: collections.tiles.length + faultTiles.length,
-      loaded: [...collections.loaded, ...faultLoaded],
+      requested: collections.tiles.length + faults.requested,
+      loaded: [...collections.loaded, ...faults.loaded],
       errors: [
         ...collections.errors,
-        ...faultSettled.flatMap((result) => result.status === 'rejected' ? [result.reason] : []),
+        ...faults.errors,
       ],
     }),
+  };
+}
+
+async function loadFaults(clipped: BBox) {
+  const tiles = adaptiveBboxTiles(clipped, 1, 16);
+  const settled = await settleMapLimit(tiles, 2, loadFaultTile);
+  const loaded = settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
+  const warnings = loaded.flatMap(tile => [
+    ...parseFaults(tile.value.faultsCommercial, tile.stamp),
+    ...parseFaults(tile.value.faultsShallow, tile.stamp),
+  ]);
+  return {
+    warnings: withinBbox(dedupeById(warnings), clipped), requested: tiles.length, loaded,
+    errors: settled.flatMap(result => result.status === 'rejected' ? [result.reason] : []),
+  };
+}
+
+export async function loadFinnishFaultWarnings(bbox: BBox) {
+  const clipped = intersectBbox(bbox, FINLAND);
+  const data = clipped ? await loadFaults(clipped) : { warnings: [], requested: 0, loaded: [], errors: [] };
+  const id = 'vaylavirasto-faults' as const;
+  return {
+    warnings: data.warnings.map(warning => ({ ...warning, source: id })),
+    source: sourceMeta({ ...data, source: id, attribution: ATTRIBUTION, attributionUrl: ATTRIBUTION_URL, outside: !clipped }),
   };
 }
 

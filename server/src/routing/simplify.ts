@@ -6,6 +6,7 @@ import type {
   RoutingGrid,
   SimplifyPathOptions,
 } from './engineTypes.js';
+import { traceCells } from './traceCells.js';
 import { assertGridPoint, assertRoutingGrid, routingCellAt } from './grid.js';
 
 const EPSILON = 1e-10;
@@ -14,6 +15,7 @@ const NOOP_CHECKPOINT = (): void => undefined;
 interface TracedCell {
   readonly point: GridPoint;
   readonly length: number;
+  readonly direction?: { risk: RouteRisk; reasons: readonly string[] };
 }
 
 interface SegmentTrace {
@@ -185,55 +187,26 @@ function traceSegment(grid: RoutingGrid, from: GridPoint, to: GridPoint): Segmen
   if (grid.transitionAllowed?.(from, to) === false) {
     return { valid: false, cost: Number.POSITIVE_INFINITY, cells: [], blockedAt: from };
   }
-  const dx = to.x - from.x;
-  const dy = to.y - from.y;
-  const totalLength = Math.hypot(dx, dy);
-  if (totalLength === 0) {
-    const cell = routingCellAt(grid, from);
-    return cell.blocked
-      ? { valid: false, cost: Number.POSITIVE_INFINITY, cells: [], blockedAt: from }
-      : { valid: true, cost: 0, cells: [{ point: { ...from }, length: 0 }] };
-  }
-
-  const stepX = Math.sign(dx);
-  const stepY = Math.sign(dy);
-  const deltaX = dx === 0 ? Number.POSITIVE_INFINITY : 1 / Math.abs(dx);
-  const deltaY = dy === 0 ? Number.POSITIVE_INFINITY : 1 / Math.abs(dy);
-  let boundaryX = dx === 0 ? Number.POSITIVE_INFINITY : 0.5 / Math.abs(dx);
-  let boundaryY = dy === 0 ? Number.POSITIVE_INFINITY : 0.5 / Math.abs(dy);
-  let x = from.x;
-  let y = from.y;
-  let position = 0;
-  let cost = 0;
+  const a = grid.traceCoordinate?.(from) ?? from;
+  const b = grid.traceCoordinate?.(to) ?? to;
+  const totalLength = Math.hypot(b.x - a.x, b.y - a.y);
   const cells: TracedCell[] = [];
-
-  while (position < 1 - EPSILON) {
-    const point = { x, y };
+  let previous: GridPoint | undefined;
+  let cost = 0;
+  for (const { point, startT, endT } of traceCells(a, b)) {
     const cell = routingCellAt(grid, point);
-    if (cell.blocked) return { valid: false, cost: Number.POSITIVE_INFINITY, cells, blockedAt: point };
-    const nextPosition = Math.min(1, boundaryX, boundaryY);
-    const length = Math.max(0, nextPosition - position) * totalLength;
-    cells.push({ point, length });
-    cost += length * cell.costMultiplier;
-    if (nextPosition >= 1 - EPSILON) break;
-
-    const crossesX = Math.abs(boundaryX - nextPosition) <= EPSILON;
-    const crossesY = Math.abs(boundaryY - nextPosition) <= EPSILON;
-    if (crossesX && crossesY) {
-      // A zero-area corner contact still needs clearance on both sides.
-      const diagonal = { x: x + stepX, y: y + stepY };
-      if (grid.diagonalCornerTransitionAllowed?.(point, diagonal) !== true) {
-        const horizontal = { x: x + stepX, y };
-        const vertical = { x, y: y + stepY };
-        for (const side of [horizontal, vertical]) {
-          const sideCell = routingCellAt(grid, side);
-          if (sideCell.blocked) return { valid: false, cost: Number.POSITIVE_INFINITY, cells, blockedAt: side };
-        }
+    if (cell.blocked) return { valid: false, cost: Infinity, cells, blockedAt: point };
+    if (previous && point.x !== previous.x && point.y !== previous.y
+      && grid.diagonalCornerTransitionAllowed?.(previous, point) !== true) {
+      for (const side of [{ x: previous.x, y: point.y }, { x: point.x, y: previous.y }]) {
+        if (routingCellAt(grid, side).blocked) return { valid: false, cost: Infinity, cells, blockedAt: side };
       }
     }
-    if (crossesX) { x += stepX; boundaryX += deltaX; }
-    if (crossesY) { y += stepY; boundaryY += deltaY; }
-    position = nextPosition;
+    const length = (endT - startT) * totalLength;
+    const direction = grid.transitionDetails?.(a, b, point);
+    cells.push({ point, length, direction });
+    cost += length * cell.costMultiplier * (direction?.costMultiplier ?? 1);
+    previous = point;
   }
   return { valid: true, cost, cells };
 }
@@ -252,7 +225,9 @@ function riskRank(risk: RouteRisk): number {
 
 function maxTraceRisk(grid: RoutingGrid, trace: SegmentTrace): number {
   let maximum = 0;
-  for (const entry of trace.cells) maximum = Math.max(maximum, riskRank(routingCellAt(grid, entry.point).risk));
+  for (const entry of trace.cells) {
+    maximum = Math.max(maximum, riskRank(routingCellAt(grid, entry.point).risk), riskRank(entry.direction?.risk ?? 'clear'));
+  }
   return maximum;
 }
 
@@ -281,9 +256,11 @@ function introducesNewReason(
   for (let index = fromIndex; index < toIndex; index++) {
     for (const entry of edgeTraces[index]!.cells) {
       for (const reason of routingCellAt(grid, entry.point).reasons ?? []) original.add(reason);
+      for (const reason of entry.direction?.reasons ?? []) original.add(reason);
     }
   }
   for (const entry of shortcut.cells) {
+    if (entry.direction?.reasons.some(reason => !original.has(reason))) return true;
     for (const reason of routingCellAt(grid, entry.point).reasons ?? []) {
       if (!original.has(reason)) return true;
     }

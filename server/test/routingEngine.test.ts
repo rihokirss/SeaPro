@@ -38,6 +38,21 @@ function points(result: Awaited<ReturnType<typeof findPath>>): readonly GridPoin
 }
 
 describe('routing A*', () => {
+  it('retains a perpendicular traffic crossing when a diagonal shortcut has a direction penalty', async () => {
+    const grid = makeGrid(Array(12).fill('.'.repeat(20)));
+    const wrong = (a: GridPoint, b: GridPoint, p: GridPoint) => p.y >= 5 && p.y <= 6 && b.x < a.x;
+    grid.transitionCostMultiplier = (a, b) => wrong(a, b, b) ? 50 : 1;
+    grid.transitionDetails = (a, b, p) => wrong(a, b, p)
+      ? { costMultiplier: 50, risk: 'caution', reasons: ['traffic_wrong_way'] }
+      : { costMultiplier: 1, risk: 'clear', reasons: [] };
+    const start = { x: 17, y: 1 };
+    const end = { x: 2, y: 10 };
+    const path = points(await findPath(grid, start, end));
+    const shortened = simplifyPath(grid, path, { preserveRisk: true });
+    expect(shortened.length).toBeGreaterThan(2);
+    expect(validatePath(grid, shortened).totalCost).toBeLessThanOrEqual(validatePath(grid, path).totalCost + 1e-8);
+  });
+
   it('finds a deterministic hierarchical route around an island', async () => {
     const grid = makeGrid([
       '.............',

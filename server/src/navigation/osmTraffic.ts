@@ -67,6 +67,8 @@ export async function fetchTrafficSchemes(
 }
 
 export interface TrafficSchemeSnapshot {
+  tilesRequested: number;
+  tilesLoaded: number;
   trafficSchemes: TrafficScheme[];
   fetchedAt: string;
   ageSeconds: number;
@@ -92,6 +94,8 @@ export async function fetchTrafficSchemesSnapshot(
   const oldest = snapshot.loaded.reduce((result, tile) =>
     tile.ageSeconds > result.ageSeconds ? tile : result);
   return {
+    tilesRequested: snapshot.requested.length,
+    tilesLoaded: snapshot.loaded.length,
     trafficSchemes: [...merged.values()],
     fetchedAt: oldest.stamp.fetchedAt,
     ageSeconds: oldest.ageSeconds,

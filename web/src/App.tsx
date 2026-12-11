@@ -28,7 +28,7 @@ import { useTheme } from './lib/theme';
 import { loadSpeedUnit, saveSpeedUnit, type SpeedUnit } from './lib/units';
 import { loadMapView, saveMapView } from './lib/mapView';
 import { loadLayerState, saveLayerState } from './lib/layerState';
-import { initialNavigationWaypointIndex, navigationWaypointReached } from './lib/routeNavigation';
+import { initialNavigationWaypointIndex, navigationPath, navigationWaypointReached } from './lib/routeNavigation';
 import { floorToHour, formatDateTime } from './lib/time';
 import { MapView } from './map/MapView';
 import { radarFrameAt } from './map/basemaps';
@@ -494,19 +494,11 @@ export function App() {
     route: Route;
     analysis: RouteAnalysis | null;
   } | null>(null);
-  const candidateNavigationWaypoints = useMemo(
-    () => route.plan && route.plan.navigationWaypoints.length >= 2
-      ? route.plan.navigationWaypoints
-      : route.waypoints,
-    [route.plan, route.waypoints],
-  );
-  const navigationWaypoints = activeNavigationSnapshot
-    ? activeNavigationSnapshot.route.plan?.navigationWaypoints
-      ?? activeNavigationSnapshot.route.waypoints
-    : candidateNavigationWaypoints;
+  const navigatingRoute = activeNavigationSnapshot?.route ?? route;
+  const navigationWaypoints = useMemo(() => navigationPath(navigatingRoute), [navigatingRoute]);
 
   const startNavigation = useCallback(() => {
-    if (candidateNavigationWaypoints.length < 2) return;
+    if (navigationWaypoints.length < 2) return;
     cancelRoutePlanRequest();
     setRoutePlanPreview(null); setRoutePlanError(null);
     setActiveNavigationSnapshot({
@@ -520,7 +512,7 @@ export function App() {
     navigationStartedAt.current = Date.now(); setRouteOpen(false); setRouteEditing(false);
     vesselTracking.follow(null);
     geo.startWatch();
-  }, [candidateNavigationWaypoints.length, cancelRoutePlanRequest, route, routeAnalysis, geo.position, geo.startWatch]);
+  }, [navigationWaypoints.length, cancelRoutePlanRequest, route, routeAnalysis, geo.position, geo.startWatch]);
 
   const stopNavigation = useCallback(() => {
     geo.stopWatch(); setNavigationActive(false); setOffRouteWarning(false);
@@ -552,6 +544,7 @@ export function App() {
       position,
       target,
       segmentProgress(position, previous, target),
+      navigatingRoute.plan ? navigationWaypoints[nextWaypointIndex + 1] : undefined,
     ) && nextWaypointIndex < navigationWaypoints.length - 1) {
       setNextWaypointIndex((index) => Math.min(navigationWaypoints.length - 1, index + 1));
     }
@@ -574,7 +567,7 @@ export function App() {
       }
       return [...current, { lat: position.lat, lon: position.lon, time: new Date(position.timestamp).toISOString(), speed: position.speed == null ? undefined : position.speed * 1.943844, course: position.heading ?? undefined }];
     });
-  }, [navigationActive, geo.position, navigationWaypoints, nextWaypointIndex, followingPosition, recordTrack]);
+  }, [navigationActive, geo.position, navigatingRoute.plan, navigationWaypoints, nextWaypointIndex, followingPosition, recordTrack]);
 
   useEffect(() => {
     if (!navigationActive || !('wakeLock' in navigator)) return;
@@ -1379,7 +1372,7 @@ export function App() {
         />
 
         {navigationActive ? <NavigationBar
-          nextIndex={nextWaypointIndex}
+          nextIndex={navigatingRoute.plan ? undefined : nextWaypointIndex}
           distanceToNextM={navMetrics.distance}
           bearing={navMetrics.bearing}
           crossTrackM={navMetrics.crossTrack}

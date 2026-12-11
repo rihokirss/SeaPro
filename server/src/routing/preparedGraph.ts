@@ -1,9 +1,11 @@
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { distanceMetres, type BBox } from '@seapro/shared';
+import { isPackedHazards, packHazards, unpackHazards, type PackedHazards } from './hazardTiles.js';
 import { config } from '../config.js';
 import {
   TRUSTED_ROUTE_CLEARED_REASONS,
+  isHardVectorBlock,
   type RoutingCostSurface,
   type RoutingReasonCode,
 } from './costSurface.js';
@@ -204,16 +206,22 @@ export async function writePreparedRoutingGraph(
   const target = resolve(file);
   await mkdir(dirname(target), { recursive: true });
   const temporary = `${target}.${process.pid}.tmp`;
-  await writeFile(temporary, `${JSON.stringify(graph)}\n`, 'utf8');
+  const support = graph.routingSupport;
+  const stored = { ...graph, routingSupport: { ...support, hazards: packHazards(support.hazards) } };
+  await writeFile(temporary, `${JSON.stringify(stored)}\n`, 'utf8');
   await rename(temporary, target);
-  preparedCache = { path: target, mtimeMs: (await stat(target)).mtimeMs, graph };
+  preparedCache = null;
   return target;
 }
 
-let preparedCache: { path: string; mtimeMs: number; graph: PreparedRoutingGraph } | null = null;
+let preparedCache: {
+  path: string; mtimeMs: number; graph: PreparedRoutingGraph; packed?: PackedHazards;
+  window?: { key: string; graph: PreparedRoutingGraph };
+} | null = null;
 
 export async function loadPreparedRoutingGraph(
   file = config.routingGraphFile,
+  area?: BBox | 'topology',
 ): Promise<PreparedRoutingGraph | null> {
   const target = resolve(file);
   let fileStat;
@@ -223,13 +231,24 @@ export async function loadPreparedRoutingGraph(
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;
   }
-  if (preparedCache?.path === target && preparedCache.mtimeMs === fileStat.mtimeMs) {
-    return preparedCache.graph;
+  if (preparedCache?.path !== target || preparedCache.mtimeMs !== fileStat.mtimeMs) {
+    const parsed = JSON.parse(await readFile(target, 'utf8'));
+    const hazards: unknown = parsed?.routingSupport?.hazards;
+    const packed = isPackedHazards(hazards) ? hazards : undefined;
+    if (packed) parsed.routingSupport.hazards = [];
+    assertPreparedRoutingGraph(parsed);
+    preparedCache = { path: target, mtimeMs: fileStat.mtimeMs, graph: parsed, packed };
   }
-  const parsed: unknown = JSON.parse(await readFile(target, 'utf8'));
-  assertPreparedRoutingGraph(parsed);
-  preparedCache = { path: target, mtimeMs: fileStat.mtimeMs, graph: parsed };
-  return parsed;
+  const { graph, packed } = preparedCache;
+  if (!packed || area === 'topology') return graph;
+  const key = area?.join(',');
+  if (key && preparedCache.window?.key === key) return preparedCache.window.graph;
+  const hazards = unpackHazards(packed, area);
+  const localGraph = { ...graph, routingSupport: { ...graph.routingSupport, hazards } };
+  // Retain at most one normal-sized window. Vessel-specific edges and live
+  // layers are always rebuilt, even for an identical planning window.
+  if (key && hazards.length <= 200_000) preparedCache.window = { key, graph: localGraph };
+  return localGraph;
 }
 
 interface PreparedGraphGeoJsonCache {
@@ -352,6 +371,7 @@ export function trustPreparedPathOnSurface(
       const memo = trustedCells.get(id);
       if (memo) return memo;
       const cell = surface.cellAt(x, y);
+      if (isHardVectorBlock(cell)) return cell;
       const reasons = retainedReasons(cell.reasons);
       appendUnique(reasons, metadata.official ? 'official_corridor' : 'recommended_route');
       const trustedCell: RoutingCell = {
@@ -368,7 +388,7 @@ export function trustPreparedPathOnSurface(
     detailsAt(x, y) {
       const details = surface.detailsAt(x, y);
       const metadata = metadataAt(x, y);
-      if (!metadata) return details;
+      if (!metadata || isHardVectorBlock(details)) return details;
       const reasons = retainedReasons(details.reasons) as RoutingReasonCode[];
       appendUnique(reasons, metadata.official ? 'official_corridor' : 'recommended_route');
       return {
@@ -392,7 +412,7 @@ function extractSourceLines(corridors: readonly RoutingCorridor[]): {
   duplicateLines: number;
 } {
   const lines: SourceLine[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, SourceLine>();
   let inputLines = 0;
   let rejectedLines = 0;
   let duplicateLines = 0;
@@ -410,12 +430,22 @@ function extractSourceLines(corridors: readonly RoutingCorridor[]): {
         continue;
       }
       const key = canonicalLineKey(coordinates);
-      if (seen.has(key)) {
+      const existing = seen.get(key);
+      if (existing) {
+        if (existing.corridor.official === corridor.official) {
+          const first = existing.corridor;
+          existing.corridor = { ...first,
+            sweptDepthM: minimumDefined(first.sweptDepthM ?? first.depthM, corridor.sweptDepthM ?? corridor.depthM),
+            maxDraughtM: minimumDefined(first.maxDraughtM, corridor.maxDraughtM),
+            widthM: minimumDefined(first.widthM, corridor.widthM),
+          };
+        }
         duplicateLines++;
         continue;
       }
-      seen.add(key);
-      lines.push({ id: `${corridor.id}:${lineIndex}`, coordinates, corridor });
+      const line = { id: `${corridor.id}:${lineIndex}`, coordinates, corridor };
+      seen.set(key, line);
+      lines.push(line);
     }
   }
   return { lines, inputLines, rejectedLines, duplicateLines };
@@ -609,9 +639,9 @@ function assembleGraph(segments: readonly RawSegment[]): {
         existing.official ||= corridor.official;
         appendUnique(existing.sourceIds, corridor.source);
         appendUnique(existing.sourceFeatureIds, corridor.id);
-        existing.depthM = maximumDefined(existing.depthM, corridor.sweptDepthM ?? corridor.depthM);
-        existing.maxDraughtM = maximumDefined(existing.maxDraughtM, corridor.maxDraughtM);
-        existing.widthM = maximumDefined(existing.widthM, corridor.widthM);
+        existing.depthM = minimumDefined(existing.depthM, corridor.sweptDepthM ?? corridor.depthM);
+        existing.maxDraughtM = minimumDefined(existing.maxDraughtM, corridor.maxDraughtM);
+        existing.widthM = minimumDefined(existing.widthM, corridor.widthM);
         continue;
       }
       edges.set(key, {
@@ -712,10 +742,10 @@ function appendUnique<T>(items: T[], value: T): void {
   if (!items.includes(value)) items.push(value);
 }
 
-function maximumDefined(a: number | undefined, b: number | undefined): number | undefined {
+function minimumDefined(a: number | undefined, b: number | undefined): number | undefined {
   if (a === undefined) return b;
   if (b === undefined) return a;
-  return Math.max(a, b);
+  return Math.min(a, b);
 }
 
 function optionalNumber<K extends string>(key: K, value: number | undefined): Partial<Record<K, number>> {
