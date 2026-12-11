@@ -212,32 +212,43 @@ function toProviderError(providerId: string, err: unknown): ProviderError {
 
 export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
   await registerHistoryApi(app);
-  app.get('/api/health', async () => ({
+  const serviceHealth = () => ({
     ok: true,
     version: config.appVersion,
     time: new Date().toISOString(),
-    openMeteo: {
-      mode: openMeteoMode(),
-      usage: usageMeter.snapshot(openMeteoMode() === 'commercial' ? config.openMeteoMonthlyLimit : 300_000),
-    },
-    // Päringueelarve seis — ilma selleta on "miks tuulekiht kadus?" pime koht.
-    budgets: rateLimiter.stats(),
-    history: historyHealth(),
-    // Vahemälu maht: kirjed kasvavad kaardi kerimisega ja piiri lähedus on
-    // ainus märk sellest, et väljatõstmine on tööle hakanud.
-    cache: { entries: cache.size, megabytes: Math.round((cache.bytes / 1048576) * 10) / 10 },
-    routingWarmup: routingWarmup.status(),
-    hisSnapshot: await database.query(`
-      SELECT s.completed_at, s.actual_counts
-      FROM his_active_snapshot a JOIN his_snapshots s ON s.id=a.snapshot_id
-      WHERE a.singleton=true
-    `).then(({ rows }) => rows[0]
-      ? { available: true, completedAt: rows[0].completed_at, counts: rows[0].actual_counts,
-          stale: Date.now() - new Date(rows[0].completed_at).getTime() > 30 * 86_400_000,
-          refreshDays: 30 }
-      : { available: false, refreshDays: 30 })
-      .catch(() => ({ available: false, error: 'Andmebaas ei ole kättesaadav', refreshDays: 30 })),
-  }));
+  });
+  app.get('/api/health', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return serviceHealth();
+  });
+  app.get('/api/health/details', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const mode = openMeteoMode();
+    return {
+      ...serviceHealth(),
+      openMeteo: {
+        mode,
+        usage: usageMeter.snapshot(mode === 'commercial' ? config.openMeteoMonthlyLimit : 300_000),
+      },
+      // Päringueelarve seis — ilma selleta on "miks tuulekiht kadus?" pime koht.
+      budgets: rateLimiter.stats(),
+      history: historyHealth(),
+      // Vahemälu maht: kirjed kasvavad kaardi kerimisega ja piiri lähedus on
+      // ainus märk sellest, et väljatõstmine on tööle hakanud.
+      cache: { entries: cache.size, megabytes: Math.round((cache.bytes / 1048576) * 10) / 10 },
+      routingWarmup: routingWarmup.status(),
+      hisSnapshot: await database.query(`
+        SELECT s.completed_at, s.actual_counts
+        FROM his_active_snapshot a JOIN his_snapshots s ON s.id=a.snapshot_id
+        WHERE a.singleton=true
+      `).then(({ rows }) => rows[0]
+        ? { available: true, completedAt: rows[0].completed_at, counts: rows[0].actual_counts,
+            stale: Date.now() - new Date(rows[0].completed_at).getTime() > 30 * 86_400_000,
+            refreshDays: 30 }
+        : { available: false, refreshDays: 30 })
+        .catch(() => ({ available: false, error: 'Andmebaas ei ole kättesaadav', refreshDays: 30 })),
+    };
+  });
 
   app.get('/api/config', async () => ({
     defaultLat: config.defaultLat,

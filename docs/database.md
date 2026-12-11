@@ -123,7 +123,7 @@ selle `data/` kausta. AIS-andmebaasi tagasipöördumisel ei kustutata.
   punktid, eraldatud rajalõigud, tegeliku ajaloo piirid ja teadaolevad katkestused.
   Üle 100 000 punkti korral palutakse valida lühem periood (HTTP 413).
 - Vigased sisendid annavad 400, andmebaasikatkestus 503. Tühi tulemus ei varja viga.
-- `/api/health` → `history` näitab järjekorda, kirjutusaega, kehtivaid seadeid,
+- `/api/health/details` → `history` näitab järjekorda, kirjutusaega, kehtivaid seadeid,
   viimast hooldust, katkestusi ning salvestusmahu hinnangut.
 
 Laeva popupist saab avada raja, panna kaardi laevale järgnema või lisada lemmiku.

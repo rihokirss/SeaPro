@@ -524,7 +524,7 @@ export class Cache {
     return this.#stale.size;
   }
 
-  /** Ligikaudne mälukulu baitides — `/api/health` näitab seda. */
+  /** Ligikaudne mälukulu baitides — `/api/health/details` näitab seda. */
   get bytes(): number {
     return this.#bytes;
   }

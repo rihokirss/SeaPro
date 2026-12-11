@@ -73,7 +73,7 @@ The server separately measures only HTTP requests actually sent to Open-Meteo,
 their estimated billing weight, and the cache hit rate. The web client sends an
 anonymous random session ID; the server stores only a monthly salted hash of
 it. Daily and monthly totals, together with a projected monthly total based on
-the current rate, are available under `openMeteo.usage` in the `/api/health`
+the current rate, are available under `openMeteo.usage` in the `/api/health/details`
 response. The metrics are persisted in `data/openmeteo-usage.json`.
 
 To keep request volume under control:
@@ -88,10 +88,11 @@ To keep request volume under control:
 - Open-Meteo data is cached for one hour by default, and the application uses
   older cached data when possible after a limit has been reached.
 
-You can inspect the current limits through the running server's health check:
+Use `/api/health` for liveness checks. It returns `ok`, `version` and `time` without querying the database.
+The full diagnostics, including current request limits, are available at `/api/health/details`.
 
 ```bash
-curl -s http://localhost:8080/api/health | jq .budgets
+curl -s http://localhost:8080/api/health/details | jq .budgets
 ```
 
 Limits and service terms may change. Before running a public or high-traffic

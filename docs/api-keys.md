@@ -97,7 +97,7 @@ minutis, 3000 tunnis ja 8000 ööpäevas. Mõlema hosti juures kuvatakse sama
 kasutust. `cooldownSeconds` näitab konkreetse hosti HTTP 429 ooteaega.
 
 ```bash
-curl -s localhost:8080/api/health | jq .budgets
+curl -s localhost:8080/api/health/details | jq .budgets
 ```
 
 Avalike ilmapäringute geograafiline kulupiir on AIS-ist eraldi seadistatav:
@@ -128,7 +128,7 @@ juba serveris, piisab pärast võtme lisamist käsust
 kontrollida ilma võtit avaldamata:
 
 ```bash
-curl -s localhost:8080/api/health | jq .openMeteo
+curl -s localhost:8080/api/health/details | jq .openMeteo
 # {"mode":"commercial"}
 ```
 
@@ -165,7 +165,7 @@ ning loeb cache'i tulemused (`fresh`, `stale`, paralleelselt jagatud ja
 Open-Meteost laaditud).
 
 ```bash
-curl -s localhost:8080/api/health | jq .openMeteo.usage
+curl -s localhost:8080/api/health/details | jq .openMeteo.usage
 ```
 
 Vastuses on tänase ja jooksva kuu:
