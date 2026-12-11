@@ -1105,6 +1105,7 @@ export function App() {
       beamM: route.beamM,
       airDraughtM: route.airDraughtM,
     }, controller.signal).then((response) => {
+      if (controller.signal.aborted) return;
       if (response.status === 'no_route') {
         const detail = response.issues.map((issue) => {
           if (issue.message) return issue.message;
@@ -1500,9 +1501,7 @@ export function App() {
           speedUnit={speedUnit}
           vesselProfile={vesselProfile}
           onClose={() => {
-            cancelRoutePlanRequest();
             setRouteOpen(false); setRouteEndpointPicking(null);
-            setRoutePlanPreview(null); setRoutePlanError(null);
             setSelectedPlanSegmentIndex(null);
           }}
           onChange={(next) => {
@@ -1550,7 +1549,7 @@ export function App() {
           onUseEndpointLocation={useLocationForEndpoint}
           onCalculatePlan={calculateRoutePlan}
           onAcceptPlan={acceptRoutePlan}
-          onCancelPlan={() => { setRoutePlanPreview(null); setRoutePlanError(null); }}
+          onCancelPlan={() => { cancelRoutePlanRequest(); setRoutePlanPreview(null); setRoutePlanError(null); }}
           onNavigate={startNavigation}
         />
 
