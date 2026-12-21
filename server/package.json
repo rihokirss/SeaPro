@@ -16,12 +16,12 @@
     "@mapbox/vector-tile": "^3.0.0",
     "@seapro/shared": "*",
     "d3-contour": "^4.0.3",
-    "fastify": "^5.12.8",
+    "fastify": "^5.12.10",
     "geotiff": "^3.0.5",
-    "mqtt": "^5.17.0",
+    "mqtt": "^5.18.0",
     "pbf": "^5.2.1",
     "pg": "^8.23.1",
-    "ws": "^8.23.1"
+    "ws": "^8.23.3"
   },
   "devDependencies": {
     "@types/d3-contour": "^3.0.6",
